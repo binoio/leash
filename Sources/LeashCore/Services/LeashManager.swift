@@ -13,6 +13,7 @@ public final class LeashManager: ObservableObject {
     @Published public var showingJoinRoomSheet: Bool = false
 
     public let permissions = PermissionsManager()
+    public let loginItem = LoginItemManager()
     private let store: LeashConfigStore
     private let sleepAssertion = SleepAssertionManager()
     private var connectionCancellables: [String: AnyCancellable] = [:]
@@ -29,7 +30,7 @@ public final class LeashManager: ObservableObject {
         for room in loaded.rooms {
             let conn = RoomConnection(config: room)
             registerConnection(conn, for: room.id)
-            if room.autoConnect {
+            if room.autoJoin {
                 conn.connect()
             }
         }
@@ -77,7 +78,8 @@ public final class LeashManager: ObservableObject {
         allowTerminal: Bool,
         allowScreen: Bool,
         allowInteractiveControl: Bool,
-        autoApproveRemoteControl: Bool
+        autoApproveRemoteControl: Bool,
+        autoJoin: Bool = false
     ) throws {
         let parsed = try ParsedRoomLink.parse(rawURL)
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,6 +95,7 @@ public final class LeashManager: ObservableObject {
             rooms[idx].allowScreen = allowScreen
             rooms[idx].allowInteractiveControl = allowInteractiveControl
             rooms[idx].autoApproveRemoteControl = autoApproveRemoteControl
+            rooms[idx].autoJoin = autoJoin
             connections[parsed.roomId]?.updateConfig(rooms[idx])
             connections[parsed.roomId]?.connect()
         } else {
@@ -106,7 +109,8 @@ public final class LeashManager: ObservableObject {
                 allowTerminal: allowTerminal,
                 allowScreen: allowScreen,
                 allowInteractiveControl: allowInteractiveControl,
-                autoApproveRemoteControl: autoApproveRemoteControl
+                autoApproveRemoteControl: autoApproveRemoteControl,
+                autoJoin: autoJoin
             )
             rooms.insert(room, at: 0)
             let conn = RoomConnection(config: room)

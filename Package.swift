@@ -22,7 +22,8 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("ImageIO"),
-                .linkedFramework("ScreenCaptureKit")
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("ServiceManagement")
             ]
         ),
         .executableTarget(

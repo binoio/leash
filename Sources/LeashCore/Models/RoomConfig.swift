@@ -36,7 +36,7 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
     public var allowScreen: Bool
     public var allowInteractiveControl: Bool   // true => --rw, false => --ro
     public var autoApproveRemoteControl: Bool  // true => start immediately for [owner], false => prompt locally
-    public var autoConnect: Bool
+    public var autoJoin: Bool                  // connect automatically when Leash launches
     public var shellPath: String
     public var screenFPS: Int
     public var screenMaxWidth: Int
@@ -53,7 +53,7 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
         allowScreen: Bool = true,
         allowInteractiveControl: Bool = true,
         autoApproveRemoteControl: Bool = true,
-        autoConnect: Bool = true,
+        autoJoin: Bool = false,
         shellPath: String = "/bin/zsh",
         screenFPS: Int = 5,
         screenMaxWidth: Int = 1280
@@ -69,10 +69,37 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
         self.allowScreen = allowScreen
         self.allowInteractiveControl = allowInteractiveControl
         self.autoApproveRemoteControl = autoApproveRemoteControl
-        self.autoConnect = autoConnect
+        self.autoJoin = autoJoin
         self.shellPath = shellPath
         self.screenFPS = screenFPS
         self.screenMaxWidth = screenMaxWidth
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, origin, roomSecret, ownerFingerprint, label, hostName, identity
+        case allowTerminal, allowScreen, allowInteractiveControl, autoApproveRemoteControl
+        case autoJoin, shellPath, screenFPS, screenMaxWidth
+    }
+
+    // 1.0.0 stored an implicit `autoConnect: true` on every room; it is intentionally
+    // ignored so auto-join is opt-in per room from 1.1.0 on.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.origin = try c.decode(String.self, forKey: .origin)
+        self.roomSecret = try c.decode(String.self, forKey: .roomSecret)
+        self.ownerFingerprint = try c.decode(String.self, forKey: .ownerFingerprint)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.hostName = try c.decode(String.self, forKey: .hostName)
+        self.identity = try c.decode(CollarIdentity.self, forKey: .identity)
+        self.allowTerminal = try c.decodeIfPresent(Bool.self, forKey: .allowTerminal) ?? true
+        self.allowScreen = try c.decodeIfPresent(Bool.self, forKey: .allowScreen) ?? true
+        self.allowInteractiveControl = try c.decodeIfPresent(Bool.self, forKey: .allowInteractiveControl) ?? true
+        self.autoApproveRemoteControl = try c.decodeIfPresent(Bool.self, forKey: .autoApproveRemoteControl) ?? true
+        self.autoJoin = try c.decodeIfPresent(Bool.self, forKey: .autoJoin) ?? false
+        self.shellPath = try c.decodeIfPresent(String.self, forKey: .shellPath) ?? "/bin/zsh"
+        self.screenFPS = try c.decodeIfPresent(Int.self, forKey: .screenFPS) ?? 5
+        self.screenMaxWidth = try c.decodeIfPresent(Int.self, forKey: .screenMaxWidth) ?? 1280
     }
 
     public var canonicalURL: String {

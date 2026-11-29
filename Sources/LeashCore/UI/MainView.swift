@@ -172,6 +172,8 @@ private struct RoomCardView: View {
                     Toggle("Screen", isOn: binding(\.allowScreen))
                     Toggle("Interactive Control", isOn: binding(\.allowInteractiveControl))
                     Toggle("Auto-Approve Owner", isOn: binding(\.autoApproveRemoteControl))
+                    Toggle("Auto-Join", isOn: binding(\.autoJoin))
+                        .help("Connect to this room automatically when Leash launches")
                     Spacer()
                     Button {
                         if let url = URL(string: connection.config.canonicalURL) {
@@ -230,6 +232,7 @@ private struct JoinRoomSheet: View {
     @State private var allowScreen: Bool = true
     @State private var allowInteractiveControl: Bool = true
     @State private var autoApproveRemoteControl: Bool = true
+    @State private var autoJoin: Bool = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -266,6 +269,7 @@ private struct JoinRoomSheet: View {
                     Toggle("Allow Remote Screen Share (ScreenCaptureKit)", isOn: $allowScreen)
                     Toggle("Allow Interactive Remote Control (owner keyboard & pointer)", isOn: $allowInteractiveControl)
                     Toggle("Auto-approve remote control requests from room owner", isOn: $autoApproveRemoteControl)
+                    Toggle("Auto-join this room when Leash launches", isOn: $autoJoin)
                 }
                 .padding(6)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -290,7 +294,8 @@ private struct JoinRoomSheet: View {
                             allowTerminal: allowTerminal,
                             allowScreen: allowScreen,
                             allowInteractiveControl: allowInteractiveControl,
-                            autoApproveRemoteControl: autoApproveRemoteControl
+                            autoApproveRemoteControl: autoApproveRemoteControl,
+                            autoJoin: autoJoin
                         )
                         dismiss()
                     } catch {

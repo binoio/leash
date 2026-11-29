@@ -3,17 +3,40 @@ import SwiftUI
 public struct SettingsView: View {
     @ObservedObject public var manager: LeashManager
     @ObservedObject public var permissions: PermissionsManager
+    @ObservedObject public var loginItem: LoginItemManager
     private let updatesSection: AnyView?
 
     public init(manager: LeashManager, updatesSection: AnyView? = nil) {
         self.manager = manager
         self.permissions = manager.permissions
+        self.loginItem = manager.loginItem
         self.updatesSection = updatesSection
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Form {
+                Section("General") {
+                    Toggle("Launch Leash at login", isOn: launchAtLoginBinding)
+                    if loginItem.requiresApproval {
+                        HStack(spacing: 8) {
+                            Text("Allow Leash in System Settings → General → Login Items.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("Open Login Items") { loginItem.openSystemSettings() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    } else if let error = loginItem.lastError {
+                        Text(error).font(.caption).foregroundStyle(.red)
+                    } else {
+                        Text("Rooms marked Auto-Join connect automatically whenever Leash launches.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Section("Appearance") {
                     Toggle("Show menu bar item", isOn: showMenuBarBinding)
                     Toggle("Show Dock Icon", isOn: showDockIconBinding)
@@ -85,10 +108,18 @@ public struct SettingsView: View {
             .formStyle(.grouped)
         }
         .padding(24)
-        .frame(width: 520, height: updatesSection != nil ? 620 : 500)
+        .frame(width: 520, height: updatesSection != nil ? 720 : 600)
         .onAppear {
             permissions.startMonitoring()
+            loginItem.refresh()
         }
+    }
+
+    private var launchAtLoginBinding: Binding<Bool> {
+        Binding(
+            get: { loginItem.isEnabled },
+            set: { loginItem.setEnabled($0) }
+        )
     }
 
     private var keepAwakeBinding: Binding<Bool> {

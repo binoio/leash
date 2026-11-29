@@ -92,6 +92,41 @@ final class LeashTests: XCTestCase {
         XCTAssertTrue(AppPresentationMode.menuBarOnly.showsMenuBarIcon)
     }
 
+    func testAutoJoinDefaultsOffAndRoundtrips() throws {
+        var room = JoinedRoomConfig(
+            id: "Wj9X65EUE4rnCgD4MCbn3Q",
+            origin: "https://collar.example.com",
+            roomSecret: "K8XosCPHogjwqJAK4CrOWg",
+            ownerFingerprint: "HJbQrn7w06l79ELc",
+            label: "Mac Studio",
+            hostName: "Leash (Mac Studio)"
+        )
+        XCTAssertFalse(room.autoJoin)
+
+        room.autoJoin = true
+        let decoded = try JSONDecoder().decode(JoinedRoomConfig.self, from: JSONEncoder().encode(room))
+        XCTAssertEqual(decoded, room)
+        XCTAssertTrue(decoded.autoJoin)
+    }
+
+    func testLegacyAutoConnectIsIgnored() throws {
+        let room = JoinedRoomConfig(
+            id: "Wj9X65EUE4rnCgD4MCbn3Q",
+            origin: "https://collar.example.com",
+            roomSecret: "K8XosCPHogjwqJAK4CrOWg",
+            ownerFingerprint: "HJbQrn7w06l79ELc",
+            label: "Mac Studio",
+            hostName: "Leash (Mac Studio)"
+        )
+        // Shape written by Leash 1.0.0: `autoConnect: true`, no `autoJoin`.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(room)) as? [String: Any])
+        json.removeValue(forKey: "autoJoin")
+        json["autoConnect"] = true
+        let legacy = try JSONDecoder().decode(JoinedRoomConfig.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertFalse(legacy.autoJoin)
+        XCTAssertEqual(legacy.identity, room.identity)
+    }
+
     func testNativeTerminalSessionRunsCommand() throws {
         let exp = expectation(description: "PTY echoed marker and exited")
         var output = ""
