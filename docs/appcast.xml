@@ -6,6 +6,27 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.1.0</title>
+            <pubDate>Sun, 29 Nov 2026 16:23:48 -0500</pubDate>
+            <sparkle:version>1.1.0</sparkle:version>
+            <sparkle:shortVersionString>1.1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.1.0</title></head>
+  <body>
+    <h2>Leash 1.1.0</h2>
+    <ul>
+      <li><strong>Launch at Login</strong>: New setting in Settings → General to start Leash automatically when you log in. Off by default.</li>
+      <li><strong>Per-Room Auto-Join</strong>: Mark any remembered room as Auto-Join to have Leash connect to it on launch. Off by default for every room, including rooms joined with 1.0.0.</li>
+    </ul>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.1.0/Leash-1.1.0.zip" length="4007048" type="application/octet-stream" sparkle:edSignature="28By9a/dpjc4CGrZpq6VrwSALykjIPgjI6Hj9Ft9vAETa56njPLf80onPIh/k34FU5G2yqd/xzsTQESYTxuKBA=="/>
+        </item>
+        <item>
             <title>1.0.0</title>
             <pubDate>Sun, 29 Nov 2026 16:10:22 -0500</pubDate>
             <sparkle:version>1.0.0</sparkle:version>
