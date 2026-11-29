@@ -1,0 +1,117 @@
+import Foundation
+import XCTest
+@testable import LeashCore
+
+final class LeashTests: XCTestCase {
+    func testCryptoEncryptSignAndVerifyRoundtrip() throws {
+        let identity = CollarIdentity.generate()
+        let roomId = "Q4DBx8-qTt2qK8H1j4Hl7g"
+        let roomSecret = CollarCrypto.randomBase64URL(byteCount: 16)
+
+        let env = try CollarCrypto.encryptAndSign(
+            roomId: roomId,
+            roomSecret: roomSecret,
+            identity: identity,
+            payload: ["kind": "host_state", "hostName": "Leash (Test)"],
+            type: "screen",
+            notify: false
+        )
+
+        let dec = try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: roomSecret, envelope: env)
+        XCTAssertEqual(dec.senderFingerprint, identity.fingerprint)
+        XCTAssertEqual(dec.payload["kind"] as? String, "host_state")
+        XCTAssertEqual(dec.payload["hostName"] as? String, "Leash (Test)")
+
+        // Tampered ciphertext must fail verification
+        let tampered = CollarEnvelope(
+            id: env.id,
+            roomId: env.roomId,
+            type: env.type,
+            ciphertext: env.ciphertext + "A",
+            iv: env.iv,
+            senderPubKey: env.senderPubKey,
+            signature: env.signature,
+            notify: env.notify
+        )
+        XCTAssertThrowsError(try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: roomSecret, envelope: tampered))
+    }
+
+    func testParseRoomLinks() throws {
+        let link = try ParsedRoomLink.parse("https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc")
+        XCTAssertEqual(link.origin, "https://collar.example.com")
+        XCTAssertEqual(link.roomId, "Wj9X65EUE4rnCgD4MCbn3Q")
+        XCTAssertEqual(link.roomSecret, "K8XosCPHogjwqJAK4CrOWg")
+        XCTAssertEqual(link.ownerFingerprint, "HJbQrn7w06l79ELc")
+
+        let subpathLink = try ParsedRoomLink.parse("https://example.com/collar/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc")
+        XCTAssertEqual(subpathLink.origin, "https://example.com/collar")
+
+        let owner = CollarIdentity.generate()
+        let pairLink = try ParsedRoomLink.parse("https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#pair=K8XosCPHogjwqJAK4CrOWg.\(owner.pubKey).\(owner.privSeed)&name=studio")
+        XCTAssertEqual(pairLink.ownerFingerprint, owner.fingerprint)
+        XCTAssertEqual(pairLink.suggestedName, "studio")
+
+        XCTAssertThrowsError(try ParsedRoomLink.parse("https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q"))
+    }
+
+    func testReplayGuardRejectsDuplicates() {
+        let guarder = ReplayGuard(ttl: 60)
+        XCTAssertTrue(guarder.accept("sig-1"))
+        XCTAssertFalse(guarder.accept("sig-1"))
+        XCTAssertTrue(guarder.accept("sig-2"))
+    }
+
+    func testConfigStoreRoundtrip() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("leash-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = LeashConfigStore(directory: dir)
+        let room = JoinedRoomConfig(
+            id: "Wj9X65EUE4rnCgD4MCbn3Q",
+            origin: "https://collar.example.com",
+            roomSecret: "K8XosCPHogjwqJAK4CrOWg",
+            ownerFingerprint: "HJbQrn7w06l79ELc",
+            label: "Mac Studio",
+            hostName: "Leash (Mac Studio)",
+            allowTerminal: true,
+            allowScreen: true,
+            allowInteractiveControl: true,
+            autoApproveRemoteControl: true
+        )
+        XCTAssertFalse(LeashStoreData().keepAwakeWhenJoined)
+        store.save(LeashStoreData(presentationMode: .dockOnly, hasCompletedOnboarding: true, keepAwakeWhenJoined: true, rooms: [room]))
+
+        let loaded = store.load()
+        XCTAssertEqual(loaded.presentationMode, .dockOnly)
+        XCTAssertTrue(loaded.hasCompletedOnboarding)
+        XCTAssertTrue(loaded.keepAwakeWhenJoined)
+        XCTAssertEqual(loaded.rooms, [room])
+        XCTAssertTrue(AppPresentationMode.dockOnly.showsDockIcon)
+        XCTAssertFalse(AppPresentationMode.dockOnly.showsMenuBarIcon)
+        XCTAssertFalse(AppPresentationMode.menuBarOnly.showsDockIcon)
+        XCTAssertTrue(AppPresentationMode.menuBarOnly.showsMenuBarIcon)
+    }
+
+    func testNativeTerminalSessionRunsCommand() throws {
+        let exp = expectation(description: "PTY echoed marker and exited")
+        var output = ""
+        let lock = NSLock()
+
+        let session = NativeTerminalSession(
+            mode: "rw",
+            title: "Test PTY",
+            onOutput: { data in
+                lock.lock()
+                output += String(decoding: data, as: UTF8.self)
+                lock.unlock()
+            },
+            onExit: { _ in
+                exp.fulfill()
+            }
+        )
+
+        try session.start(shellPath: "/bin/sh", arguments: ["-c", "echo LEASH_PTY_OK"])
+        wait(for: [exp], timeout: 5.0)
+        XCTAssertTrue(output.contains("LEASH_PTY_OK"), "Expected LEASH_PTY_OK in output, got: \(output)")
+    }
+}

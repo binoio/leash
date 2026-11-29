@@ -1,0 +1,9 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>Leash</title>
+    <link>https://binoio.github.io/leash/appcast.xml</link>
+    <description>Sparkle update feed for Leash.</description>
+    <language>en</language>
+  </channel>
+</rss>

@@ -1,0 +1,591 @@
+import AppKit
+import Foundation
+
+public enum RoomConnectionState: Equatable {
+    case disconnected
+    case connecting
+    case connected
+    case roomClosed
+    case kicked
+    case error(String)
+
+    public var label: String {
+        switch self {
+        case .disconnected: return "Disconnected"
+        case .connecting: return "Connecting…"
+        case .connected: return "Connected"
+        case .roomClosed: return "Room Closed"
+        case .kicked: return "Kicked"
+        case .error(let msg): return "Error: \(msg)"
+        }
+    }
+
+    public var isOnline: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+}
+
+@MainActor
+public final class RoomConnection: ObservableObject {
+    @Published public var config: JoinedRoomConfig
+    @Published public private(set) var state: RoomConnectionState = .disconnected
+    @Published public private(set) var terminalActive: Bool = false
+    @Published public private(set) var screenActive: Bool = false
+    @Published public private(set) var lastEventDescription: String = ""
+
+    private var wsTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var shouldRun = false
+    private var hasAnnouncedJoin = false
+
+    private var terminalSession: NativeTerminalSession?
+    private var screenSession: NativeScreenShareSession?
+    private let replayGuard = ReplayGuard(ttl: 600)
+    private let urlSession: URLSession
+
+    public init(config: JoinedRoomConfig) {
+        self.config = config
+        let sessionCfg = URLSessionConfiguration.default
+        sessionCfg.waitsForConnectivity = true
+        self.urlSession = URLSession(configuration: sessionCfg)
+    }
+
+    public func updateConfig(_ newConfig: JoinedRoomConfig) {
+        self.config = newConfig
+        if !newConfig.allowTerminal { stopTerminal() }
+        if !newConfig.allowScreen { stopScreen() }
+        if state.isOnline {
+            Task { await sendHostState() }
+        }
+    }
+
+    public func connect() {
+        guard !shouldRun else { return }
+        shouldRun = true
+        state = .connecting
+        startSocketLoop()
+    }
+
+    public func disconnect() {
+        shouldRun = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        stopTerminal()
+        stopScreen()
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        state = .disconnected
+    }
+
+    public func leaveRoom() async {
+        stopTerminal()
+        stopScreen()
+        if state.isOnline {
+            await sendStatus("\(config.hostName) left the room", kind: "leave")
+            await sendPresence("offline")
+        }
+        disconnect()
+    }
+
+    public func stopAllSessions() {
+        stopTerminal()
+        stopScreen()
+    }
+
+    // MARK: - WebSocket Connection & Heartbeat
+
+    private func startSocketLoop() {
+        guard shouldRun else { return }
+        receiveTask?.cancel()
+        heartbeatTask?.cancel()
+
+        receiveTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let metaOK = try await self.verifyRoomMetadata()
+                if !metaOK {
+                    self.shouldRun = false
+                    self.state = .roomClosed
+                    return
+                }
+
+                guard let wsURL = self.makeWebSocketURL() else {
+                    self.state = .error("Invalid WebSocket URL")
+                    return
+                }
+
+                let task = self.urlSession.webSocketTask(with: wsURL)
+                self.wsTask = task
+                task.resume()
+
+                self.state = .connected
+                self.lastEventDescription = "Online"
+
+                if !self.hasAnnouncedJoin {
+                    self.hasAnnouncedJoin = true
+                    await self.sendStatus("\(self.config.hostName) joined the room", kind: "join")
+                }
+                await self.sendPresence("listening")
+                await self.sendHostState()
+                self.startHeartbeat()
+
+                while self.shouldRun && !Task.isCancelled {
+                    let message = try await task.receive()
+                    switch message {
+                    case .string(let text):
+                        await self.handleRawFrame(text)
+                    case .data(let data):
+                        if let text = String(data: data, encoding: .utf8) {
+                            await self.handleRawFrame(text)
+                        }
+                    @unknown default:
+                        break
+                    }
+                }
+            } catch {
+                if !self.shouldRun || Task.isCancelled { return }
+                self.state = .error(error.localizedDescription)
+                self.scheduleReconnect()
+            }
+        }
+    }
+
+    private func startHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                guard let self, self.shouldRun, self.state.isOnline else { break }
+                await self.sendPresence("listening")
+                await self.sendHostState()
+                if let t = self.terminalSession {
+                    await self.sendTermFrame([
+                        "kind": "term_state",
+                        "sessionId": t.sessionId,
+                        "mode": t.mode,
+                        "title": t.title
+                    ])
+                }
+                if let s = self.screenSession {
+                    await self.sendScreenFrame([
+                        "kind": "screen_state",
+                        "sessionId": s.sessionId,
+                        "mode": s.mode,
+                        "title": s.title,
+                        "fps": s.fps
+                    ])
+                }
+            }
+        }
+    }
+
+    private func scheduleReconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, self.shouldRun, !Task.isCancelled else { return }
+            self.state = .connecting
+            self.startSocketLoop()
+        }
+    }
+
+    private func makeWebSocketURL() -> URL? {
+        guard var comps = URLComponents(string: config.origin) else { return nil }
+        comps.scheme = (comps.scheme == "https") ? "wss" : "ws"
+        let base = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        comps.path = base.isEmpty ? "/ws" : "/\(base)/ws"
+        comps.queryItems = [
+            URLQueryItem(name: "room", value: config.id),
+            URLQueryItem(name: "after", value: "999999999")
+        ]
+        return comps.url
+    }
+
+    private func verifyRoomMetadata() async throws -> Bool {
+        guard let url = URL(string: "\(config.origin)/api/rooms/\(config.id)") else {
+            throw URLError(.badURL)
+        }
+        let (data, response) = try await urlSession.data(from: url)
+        guard let http = response as? HTTPURLResponse else { return false }
+        if http.statusCode == 404 || http.statusCode == 410 { return false }
+        guard http.statusCode == 200 else {
+            throw NSError(domain: "Leash", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "HTTP \(http.statusCode) checking room"
+            ])
+        }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if (json["closed"] as? Bool) == true { return false }
+            if let fp = json["ownerFingerprint"] as? String, fp != config.ownerFingerprint {
+                throw CollarCryptoError.invalidSignature
+            }
+        }
+        return true
+    }
+
+    // MARK: - Outbound Envelopes
+
+    private func sendEnvelope(_ payload: [String: Any], type: String, notify: Bool) async {
+        var full = payload
+        full["senderName"] = config.hostName
+        full["senderRole"] = "agent"
+        full["ts"] = Int64(Date().timeIntervalSince1970 * 1000)
+
+        guard let env = try? CollarCrypto.encryptAndSign(
+            roomId: config.id,
+            roomSecret: config.roomSecret,
+            identity: config.identity,
+            payload: full,
+            type: type,
+            notify: notify
+        ) else { return }
+
+        if let ws = wsTask, state.isOnline {
+            struct WSFrame: Encodable {
+                let action = "send"
+                let envelope: CollarEnvelope
+            }
+            if let data = try? JSONEncoder().encode(WSFrame(envelope: env)),
+               let text = String(data: data, encoding: .utf8) {
+                try? await ws.send(.string(text))
+                return
+            }
+        }
+
+        // Fallback to HTTP POST when WS isn't ready
+        guard let url = URL(string: "\(config.origin)/api/rooms/\(config.id)/messages") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(env)
+        _ = try? await urlSession.data(for: req)
+    }
+
+    private func sendStatus(_ text: String, kind: String = "status") async {
+        await sendEnvelope(["kind": kind, "text": text], type: "status", notify: false)
+    }
+
+    private func sendPresence(_ presenceState: String) async {
+        await sendEnvelope(["kind": "presence", "state": presenceState], type: "presence", notify: false)
+    }
+
+    private func sendTermFrame(_ payload: [String: Any]) async {
+        await sendEnvelope(payload, type: "term", notify: false)
+    }
+
+    private func sendScreenFrame(_ payload: [String: Any]) async {
+        await sendEnvelope(payload, type: "screen", notify: false)
+    }
+
+    private func sendHostState() async {
+        await sendScreenFrame([
+            "kind": "host_state",
+            "hostId": config.identity.fingerprint,
+            "hostName": config.hostName,
+            "capabilities": [
+                "term": config.allowTerminal,
+                "screen": config.allowScreen,
+                "rw": config.allowInteractiveControl
+            ],
+            "termActive": terminalSession != nil,
+            "screenActive": screenSession != nil
+        ])
+    }
+
+    // MARK: - Inbound Frame Handling
+
+    private func handleRawFrame(_ text: String) async {
+        guard let data = text.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let event = raw["event"] as? String else { return }
+
+        if event == "room_closed" {
+            shouldRun = false
+            stopTerminal()
+            stopScreen()
+            state = .roomClosed
+            lastEventDescription = "Room closed by owner"
+            return
+        }
+
+        guard event == "message" || event == "term" || event == "screen",
+              let envObj = raw["data"],
+              let envData = try? JSONSerialization.data(withJSONObject: envObj),
+              let envelope = try? JSONDecoder().decode(CollarEnvelope.self, from: envData) else { return }
+
+        guard replayGuard.accept(envelope.signature) else { return }
+        guard let dec = try? CollarCrypto.verifyAndDecrypt(
+            roomId: config.id,
+            roomSecret: config.roomSecret,
+            envelope: envelope
+        ) else { return }
+
+        if dec.senderFingerprint == config.identity.fingerprint { return }
+
+        // Freshness check for ephemeral frames
+        if event == "term" || event == "screen",
+           let ts = dec.payload["ts"] as? Double {
+            let ageSec = abs(Date().timeIntervalSince1970 - ts / 1000.0)
+            if ageSec > 120 { return }
+        }
+
+        let kind = dec.payload["kind"] as? String ?? ""
+        let isOwner = dec.senderFingerprint == config.ownerFingerprint
+
+        // Handle kick from owner
+        if kind == "kick" && isOwner && (dec.payload["targetFingerprint"] as? String) == config.identity.fingerprint {
+            shouldRun = false
+            stopTerminal()
+            stopScreen()
+            await sendPresence("offline")
+            state = .kicked
+            lastEventDescription = "Kicked by room owner"
+            wsTask?.cancel(with: .normalClosure, reason: nil)
+            return
+        }
+
+        // Sync requests
+        if kind == "host_sync" || kind == "term_sync" || kind == "screen_sync" {
+            await sendHostState()
+            if kind == "term_sync", let t = terminalSession {
+                await sendTermFrame([
+                    "kind": "term_state",
+                    "sessionId": t.sessionId,
+                    "mode": t.mode,
+                    "title": t.title
+                ])
+                let sb = t.snapshotScrollback()
+                if !sb.isEmpty {
+                    await sendTermFrame([
+                        "kind": "term_out",
+                        "sessionId": t.sessionId,
+                        "data": sb.base64EncodedString()
+                    ])
+                }
+            }
+            if kind == "screen_sync", let s = screenSession {
+                await sendScreenFrame([
+                    "kind": "screen_state",
+                    "sessionId": s.sessionId,
+                    "mode": s.mode,
+                    "title": s.title,
+                    "fps": s.fps
+                ])
+                let frame = s.currentFrameBase64()
+                if !frame.isEmpty {
+                    await sendScreenFrame([
+                        "kind": "screen_frame",
+                        "sessionId": s.sessionId,
+                        "mime": "image/jpeg",
+                        "data": frame
+                    ])
+                }
+            }
+            return
+        }
+
+        // All remote control actions strictly require the pinned [owner] key
+        guard isOwner else { return }
+
+        let targetHost = dec.payload["hostId"] as? String
+        let hostMatches = (targetHost == nil || targetHost == config.identity.fingerprint)
+
+        switch kind {
+        case "host_start_term":
+            if hostMatches && config.allowTerminal {
+                await startTerminalIfApproved()
+            }
+        case "host_stop_term":
+            if hostMatches { stopTerminal() }
+        case "host_start_screen":
+            if hostMatches && config.allowScreen {
+                await startScreenIfApproved()
+            }
+        case "host_stop_screen":
+            if hostMatches { stopScreen() }
+        case "term_in":
+            guard event == "term",
+                  let t = terminalSession,
+                  t.mode == "rw",
+                  (dec.payload["sessionId"] as? String) == t.sessionId,
+                  let b64 = dec.payload["data"] as? String,
+                  let bytes = Data(base64Encoded: b64) else { return }
+            t.writeInput(bytes)
+        case "term_resize":
+            guard event == "term",
+                  let t = terminalSession,
+                  t.mode == "rw",
+                  (dec.payload["sessionId"] as? String) == t.sessionId else { return }
+            let cols = (dec.payload["cols"] as? Int) ?? Int((dec.payload["cols"] as? Double) ?? 100)
+            let rows = (dec.payload["rows"] as? Int) ?? Int((dec.payload["rows"] as? Double) ?? 30)
+            t.resize(cols: cols, rows: rows)
+        case "screen_input":
+            guard event == "screen",
+                  let s = screenSession,
+                  s.mode == "rw",
+                  (dec.payload["sessionId"] as? String) == s.sessionId else { return }
+            NativeScreenShareSession.dispatchInput(dec.payload)
+        default:
+            break
+        }
+    }
+
+    // MARK: - Terminal & Screen Lifecycle
+
+    private func confirmLocalApproval(title: String, detail: String) -> Bool {
+        if config.autoApproveRemoteControl { return true }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Allow")
+        alert.addButton(withTitle: "Deny")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func startTerminalIfApproved() async {
+        guard terminalSession == nil else { return }
+        let mode = config.allowInteractiveControl ? "rw" : "ro"
+        let approved = confirmLocalApproval(
+            title: "Allow remote terminal?",
+            detail: "Room '\(config.label)' owner requested a \(mode == "rw" ? "interactive" : "read-only") terminal on this Mac."
+        )
+        guard approved else { return }
+
+        let title = "\(config.hostName) — \(URL(fileURLWithPath: config.shellPath).lastPathComponent)"
+        let session = NativeTerminalSession(
+            mode: mode,
+            title: title,
+            onOutput: { [weak self] data in
+                Task { @MainActor in
+                    guard let self, let sid = self.terminalSession?.sessionId else { return }
+                    await self.sendTermFrame([
+                        "kind": "term_out",
+                        "sessionId": sid,
+                        "data": data.base64EncodedString()
+                    ])
+                }
+            },
+            onExit: { [weak self] code in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let sid = self.terminalSession?.sessionId ?? ""
+                    self.terminalSession = nil
+                    self.terminalActive = false
+                    if !sid.isEmpty {
+                        await self.sendTermFrame(["kind": "term_end", "sessionId": sid, "exitCode": Int(code)])
+                    }
+                    await self.sendStatus("\(self.config.hostName) ended the shared terminal")
+                    await self.sendHostState()
+                }
+            }
+        )
+
+        do {
+            try session.start(shellPath: config.shellPath)
+            terminalSession = session
+            terminalActive = true
+            lastEventDescription = "Terminal live (\(mode.uppercased()))"
+            await sendStatus("\(config.hostName) started a shared terminal (\(mode == "rw" ? "interactive" : "read-only"))")
+            await sendTermFrame([
+                "kind": "term_start",
+                "sessionId": session.sessionId,
+                "mode": mode,
+                "cols": 100,
+                "rows": 30,
+                "title": title
+            ])
+            await sendHostState()
+        } catch {
+            lastEventDescription = "Terminal failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func stopTerminal() {
+        guard let t = terminalSession else { return }
+        t.stop()
+        terminalSession = nil
+        terminalActive = false
+    }
+
+    private func startScreenIfApproved() async {
+        guard screenSession == nil else { return }
+        let mode = config.allowInteractiveControl ? "rw" : "ro"
+        let approved = confirmLocalApproval(
+            title: "Allow remote screen share?",
+            detail: "Room '\(config.label)' owner requested \(mode == "rw" ? "interactive screen control" : "read-only screen viewing") on this Mac."
+        )
+        guard approved else { return }
+
+        let title = "\(config.hostName) — Screen"
+        let session = NativeScreenShareSession(
+            mode: mode,
+            title: title,
+            fps: config.screenFPS,
+            maxWidth: config.screenMaxWidth,
+            onFrame: { [weak self] b64 in
+                Task { @MainActor in
+                    guard let self, let sid = self.screenSession?.sessionId else { return }
+                    await self.sendScreenFrame([
+                        "kind": "screen_frame",
+                        "sessionId": sid,
+                        "mime": "image/jpeg",
+                        "data": b64
+                    ])
+                }
+            },
+            onError: { [weak self] msg in
+                Task { @MainActor in
+                    guard let self, let sid = self.screenSession?.sessionId else { return }
+                    self.lastEventDescription = msg
+                    await self.sendScreenFrame([
+                        "kind": "screen_error",
+                        "sessionId": sid,
+                        "error": msg
+                    ])
+                }
+            },
+            onEnd: { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let sid = self.screenSession?.sessionId ?? ""
+                    self.screenSession = nil
+                    self.screenActive = false
+                    if !sid.isEmpty {
+                        await self.sendScreenFrame(["kind": "screen_end", "sessionId": sid])
+                    }
+                    await self.sendStatus("\(self.config.hostName) stopped screen sharing")
+                    await self.sendHostState()
+                }
+            }
+        )
+
+        screenSession = session
+        screenActive = true
+        lastEventDescription = "Screen share live (\(mode.uppercased()))"
+        await sendStatus("\(config.hostName) started screen sharing (\(mode == "rw" ? "interactive" : "read-only"))")
+        await sendScreenFrame([
+            "kind": "screen_start",
+            "sessionId": session.sessionId,
+            "mode": mode,
+            "title": title,
+            "fps": config.screenFPS
+        ])
+        await sendHostState()
+        session.start()
+    }
+
+    private func stopScreen() {
+        guard let s = screenSession else { return }
+        s.stop()
+        screenSession = nil
+        screenActive = false
+    }
+}

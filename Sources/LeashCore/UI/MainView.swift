@@ -1,0 +1,308 @@
+import AppKit
+import SwiftUI
+
+public struct MainView: View {
+    @ObservedObject public var manager: LeashManager
+    @State private var showingOnboarding = false
+
+    public init(manager: LeashManager) {
+        self.manager = manager
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+            ScrollView {
+                roomsSection
+                    .padding(20)
+            }
+        }
+        .frame(minWidth: 620, minHeight: 420)
+        .sheet(isPresented: $manager.showingJoinRoomSheet) {
+            JoinRoomSheet(manager: manager)
+        }
+        .sheet(isPresented: $showingOnboarding) {
+            FirstLaunchPermissionsSheet(manager: manager)
+        }
+        .onAppear {
+            manager.permissions.refresh()
+            if manager.shouldShowFirstLaunchPermissions {
+                showingOnboarding = true
+            }
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "link.circle.fill")
+                .font(.system(size: 24))
+                .foregroundStyle(.cyan)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Joined Rooms")
+                    .font(.title3.weight(.semibold))
+                Text("\(manager.onlineRoomCount) of \(manager.rooms.count) connected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                manager.showingJoinRoomSheet = true
+            } label: {
+                Label("Join Room", systemImage: "plus")
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial)
+    }
+
+    private var roomsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if manager.rooms.isEmpty {
+                GroupBox {
+                    VStack(spacing: 10) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.secondary)
+                        Text("No Collar rooms joined yet")
+                            .font(.subheadline.weight(.medium))
+                        Text("Join one or more Collar rooms to make this Mac's Terminal and Screen available on demand—even without an active AI agent.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
+                        Button {
+                            manager.showingJoinRoomSheet = true
+                        } label: {
+                            Label("Join a Room", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .padding(.top, 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                }
+            } else {
+                ForEach(manager.rooms) { room in
+                    if let conn = manager.connections[room.id] {
+                        RoomCardView(manager: manager, connection: conn)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct RoomCardView: View {
+    @ObservedObject var manager: LeashManager
+    @ObservedObject var connection: RoomConnection
+
+    private var dotColor: Color {
+        switch connection.state {
+        case .connected: return .green
+        case .connecting: return .orange
+        case .disconnected: return .gray
+        case .roomClosed, .kicked, .error: return .red
+        }
+    }
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 10, height: 10)
+                        .padding(.top, 5)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(connection.config.label)
+                                .font(.headline)
+                            Text(connection.state.label)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if connection.terminalActive {
+                                badge("Terminal Live", color: .cyan)
+                            }
+                            if connection.screenActive {
+                                badge("Screen Live", color: .orange)
+                            }
+                        }
+                        Text("\(connection.config.hostName) · \(connection.config.origin) · Owner \(CollarCrypto.formatFingerprint(connection.config.ownerFingerprint))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        if connection.terminalActive || connection.screenActive {
+                            Button("Stop Active") {
+                                manager.stopSessions(roomId: connection.config.id)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.orange)
+                        }
+                        if connection.state.isOnline || connection.state == .connecting {
+                            Button("Disconnect") {
+                                manager.disconnect(roomId: connection.config.id)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        } else {
+                            Button("Connect") {
+                                manager.connect(roomId: connection.config.id)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 18) {
+                    Toggle("Terminal", isOn: binding(\.allowTerminal))
+                    Toggle("Screen", isOn: binding(\.allowScreen))
+                    Toggle("Interactive Control", isOn: binding(\.allowInteractiveControl))
+                    Toggle("Auto-Approve Owner", isOn: binding(\.autoApproveRemoteControl))
+                    Spacer()
+                    Button {
+                        if let url = URL(string: connection.config.canonicalURL) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Image(systemName: "safari")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Open room in browser")
+
+                    Button(role: .destructive) {
+                        manager.leaveAndRemove(roomId: connection.config.id)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Leave and remove room")
+                }
+                .toggleStyle(.checkbox)
+                .font(.caption)
+            }
+            .padding(6)
+        }
+    }
+
+    private func binding(_ keyPath: WritableKeyPath<JoinedRoomConfig, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { connection.config[keyPath: keyPath] },
+            set: { newValue in
+                var copy = connection.config
+                copy[keyPath: keyPath] = newValue
+                manager.updateRoom(copy)
+            }
+        )
+    }
+
+    private func badge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.16), in: Capsule())
+    }
+}
+
+private struct JoinRoomSheet: View {
+    @ObservedObject var manager: LeashManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var roomURL: String = ""
+    @State private var label: String = ""
+    @State private var hostName: String = LeashManager.defaultHostName
+    @State private var allowTerminal: Bool = true
+    @State private var allowScreen: Bool = true
+    @State private var allowInteractiveControl: Bool = true
+    @State private var autoApproveRemoteControl: Bool = true
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Join Collar Room")
+                .font(.title3.weight(.semibold))
+
+            Text("Paste a Collar room link (e.g. https://collar.example.com/r/…#secret.ownerFingerprint). Only the pinned room owner can start or control Terminal and Screen sessions.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Room Link").font(.caption.weight(.medium))
+                TextField("https://collar.example.com/r/…#…", text: $roomURL)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Room Label (optional)").font(.caption.weight(.medium))
+                    TextField("Workstation", text: $label)
+                        .textFieldStyle(.roundedBorder)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Host Name in Room").font(.caption.weight(.medium))
+                    TextField("Leash (Mac)", text: $hostName)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+
+            GroupBox("Capabilities & Control") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Allow Remote Terminal (native PTY shell)", isOn: $allowTerminal)
+                    Toggle("Allow Remote Screen Share (ScreenCaptureKit)", isOn: $allowScreen)
+                    Toggle("Allow Interactive Remote Control (owner keyboard & pointer)", isOn: $allowInteractiveControl)
+                    Toggle("Auto-approve remote control requests from room owner", isOn: $autoApproveRemoteControl)
+                }
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Join Room") {
+                    do {
+                        try manager.joinRoom(
+                            rawURL: roomURL,
+                            label: label,
+                            hostName: hostName,
+                            allowTerminal: allowTerminal,
+                            allowScreen: allowScreen,
+                            allowInteractiveControl: allowInteractiveControl,
+                            autoApproveRemoteControl: autoApproveRemoteControl
+                        )
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(roomURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+}

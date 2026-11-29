@@ -1,0 +1,190 @@
+import AppKit
+import Combine
+import Foundation
+
+@MainActor
+public final class LeashManager: ObservableObject {
+    @Published public var presentationMode: AppPresentationMode
+    @Published public var hasCompletedOnboarding: Bool
+    @Published public var keepAwakeWhenJoined: Bool
+    @Published public private(set) var isKeepingMacAwake: Bool = false
+    @Published public var rooms: [JoinedRoomConfig]
+    @Published public private(set) var connections: [String: RoomConnection] = [:]
+    @Published public var showingJoinRoomSheet: Bool = false
+
+    public let permissions = PermissionsManager()
+    private let store: LeashConfigStore
+    private let sleepAssertion = SleepAssertionManager()
+    private var connectionCancellables: [String: AnyCancellable] = [:]
+    public var onPresentationModeChanged: ((AppPresentationMode) -> Void)?
+
+    public init(store: LeashConfigStore = LeashConfigStore()) {
+        self.store = store
+        let loaded = store.load()
+        self.presentationMode = loaded.presentationMode
+        self.hasCompletedOnboarding = loaded.hasCompletedOnboarding
+        self.keepAwakeWhenJoined = loaded.keepAwakeWhenJoined
+        self.rooms = loaded.rooms
+
+        for room in loaded.rooms {
+            let conn = RoomConnection(config: room)
+            registerConnection(conn, for: room.id)
+            if room.autoConnect {
+                conn.connect()
+            }
+        }
+        updateSleepAssertion()
+    }
+
+    public var shouldShowFirstLaunchPermissions: Bool {
+        !hasCompletedOnboarding && (!permissions.screenRecordingGranted || !permissions.accessibilityGranted)
+    }
+
+    public func completeOnboarding() {
+        hasCompletedOnboarding = true
+        persist()
+    }
+
+    public static var defaultHostName: String {
+        let host = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        return "Leash (\(host))"
+    }
+
+    public var onlineRoomCount: Int {
+        connections.values.filter { $0.state.isOnline }.count
+    }
+
+    public var activeSessionCount: Int {
+        connections.values.filter { $0.terminalActive || $0.screenActive }.count
+    }
+
+    public func setPresentationMode(_ mode: AppPresentationMode) {
+        presentationMode = mode
+        persist()
+        onPresentationModeChanged?(mode)
+    }
+
+    public func setKeepAwakeWhenJoined(_ enabled: Bool) {
+        keepAwakeWhenJoined = enabled
+        persist()
+        updateSleepAssertion()
+    }
+
+    public func joinRoom(
+        rawURL: String,
+        label: String,
+        hostName: String,
+        allowTerminal: Bool,
+        allowScreen: Bool,
+        allowInteractiveControl: Bool,
+        autoApproveRemoteControl: Bool
+    ) throws {
+        let parsed = try ParsedRoomLink.parse(rawURL)
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHost = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let idx = rooms.firstIndex(where: { $0.id == parsed.roomId }) {
+            rooms[idx].origin = parsed.origin
+            rooms[idx].roomSecret = parsed.roomSecret
+            rooms[idx].ownerFingerprint = parsed.ownerFingerprint
+            rooms[idx].label = cleanLabel.isEmpty ? rooms[idx].label : cleanLabel
+            rooms[idx].hostName = cleanHost.isEmpty ? rooms[idx].hostName : cleanHost
+            rooms[idx].allowTerminal = allowTerminal
+            rooms[idx].allowScreen = allowScreen
+            rooms[idx].allowInteractiveControl = allowInteractiveControl
+            rooms[idx].autoApproveRemoteControl = autoApproveRemoteControl
+            connections[parsed.roomId]?.updateConfig(rooms[idx])
+            connections[parsed.roomId]?.connect()
+        } else {
+            let room = JoinedRoomConfig(
+                id: parsed.roomId,
+                origin: parsed.origin,
+                roomSecret: parsed.roomSecret,
+                ownerFingerprint: parsed.ownerFingerprint,
+                label: cleanLabel.isEmpty ? (parsed.suggestedName ?? "Room \(parsed.roomId.prefix(8))") : cleanLabel,
+                hostName: cleanHost.isEmpty ? Self.defaultHostName : cleanHost,
+                allowTerminal: allowTerminal,
+                allowScreen: allowScreen,
+                allowInteractiveControl: allowInteractiveControl,
+                autoApproveRemoteControl: autoApproveRemoteControl
+            )
+            rooms.insert(room, at: 0)
+            let conn = RoomConnection(config: room)
+            registerConnection(conn, for: room.id)
+            conn.connect()
+        }
+        persist()
+        updateSleepAssertion()
+    }
+
+    public func updateRoom(_ updated: JoinedRoomConfig) {
+        guard let idx = rooms.firstIndex(where: { $0.id == updated.id }) else { return }
+        rooms[idx] = updated
+        connections[updated.id]?.updateConfig(updated)
+        persist()
+    }
+
+    public func connect(roomId: String) {
+        connections[roomId]?.connect()
+    }
+
+    public func disconnect(roomId: String) {
+        connections[roomId]?.disconnect()
+    }
+
+    public func stopSessions(roomId: String) {
+        connections[roomId]?.stopAllSessions()
+    }
+
+    public func leaveAndRemove(roomId: String) {
+        Task {
+            if let conn = connections[roomId] {
+                await conn.leaveRoom()
+                connections.removeValue(forKey: roomId)
+                connectionCancellables.removeValue(forKey: roomId)
+            }
+            rooms.removeAll { $0.id == roomId }
+            persist()
+            updateSleepAssertion()
+        }
+    }
+
+    public func shutdownAll() {
+        for conn in connections.values {
+            conn.disconnect()
+        }
+        sleepAssertion.release()
+        isKeepingMacAwake = false
+    }
+
+    private func registerConnection(_ conn: RoomConnection, for roomId: String) {
+        connections[roomId] = conn
+        connectionCancellables[roomId] = conn.$state
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.updateSleepAssertion()
+            }
+    }
+
+    private func updateSleepAssertion() {
+        let hasActiveJoinedRoom = connections.values.contains {
+            $0.state.isOnline || $0.state == .connecting
+        }
+        let shouldKeepAwake = keepAwakeWhenJoined && hasActiveJoinedRoom
+        sleepAssertion.setActive(shouldKeepAwake)
+        if isKeepingMacAwake != sleepAssertion.isActive {
+            isKeepingMacAwake = sleepAssertion.isActive
+        }
+    }
+
+    private func persist() {
+        store.save(
+            LeashStoreData(
+                presentationMode: presentationMode,
+                hasCompletedOnboarding: hasCompletedOnboarding,
+                keepAwakeWhenJoined: keepAwakeWhenJoined,
+                rooms: rooms
+            )
+        )
+    }
+}
