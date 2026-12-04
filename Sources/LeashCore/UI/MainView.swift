@@ -19,7 +19,10 @@ public struct MainView: View {
             }
         }
         .frame(minWidth: 620, minHeight: 420)
-        .sheet(isPresented: $manager.showingJoinRoomSheet) {
+        .sheet(isPresented: $manager.showingJoinRoomSheet, onDismiss: {
+            manager.pendingJoinLink = nil
+            manager.linkErrorMessage = nil
+        }) {
             JoinRoomSheet(manager: manager)
         }
         .sheet(isPresented: $showingOnboarding) {
@@ -249,6 +252,31 @@ private struct JoinRoomSheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
+            if let linkError = manager.linkErrorMessage {
+                Label(linkError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if let link = manager.pendingJoinLink {
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Opened from a Connect Leash link", systemImage: "link")
+                            .font(.caption.weight(.semibold))
+                        LabeledContent("Relay", value: link.relayHost)
+                        LabeledContent("Room", value: link.roomName ?? link.room.suggestedName ?? link.room.roomId)
+                        LabeledContent("Owner key", value: CollarCrypto.formatFingerprint(link.room.ownerFingerprint))
+                        Text(alreadyJoined
+                             ? "This Mac has already joined this room. Connect keeps its current settings."
+                             : "Only join rooms you own or trust. Whoever owns this room, and devices they approve, can use what you turn on below. Everything starts off.")
+                            .foregroundStyle(alreadyJoined ? Color.secondary : Color.orange)
+                    }
+                    .font(.caption)
+                    .padding(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("Room Link").font(.caption.weight(.medium))
                 TextField("https://collar.example.com/r/…#…", text: $roomURL)
@@ -268,6 +296,7 @@ private struct JoinRoomSheet: View {
                 }
             }
 
+            if !alreadyJoined {
             GroupBox("Capabilities & Control") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Allow Remote Terminal (native PTY shell)", isOn: $allowTerminal)
@@ -278,6 +307,7 @@ private struct JoinRoomSheet: View {
                 }
                 .padding(6)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
             }
 
             if let errorMessage {
@@ -290,7 +320,12 @@ private struct JoinRoomSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Join Room") {
+                Button(alreadyJoined ? "Connect" : "Join Room") {
+                    if alreadyJoined, let link = manager.pendingJoinLink {
+                        manager.connect(roomId: link.room.roomId)
+                        dismiss()
+                        return
+                    }
                     do {
                         try manager.joinRoom(
                             rawURL: roomURL,
@@ -314,5 +349,26 @@ private struct JoinRoomSheet: View {
         }
         .padding(20)
         .frame(width: 520)
+        .onAppear(perform: applyPendingLink)
+        .onChange(of: manager.pendingJoinLink) { _, _ in applyPendingLink() }
+    }
+
+    private var alreadyJoined: Bool {
+        guard let link = manager.pendingJoinLink else { return false }
+        return manager.isJoined(roomId: link.room.roomId)
+    }
+
+    /// A link pre-fills the room but switches every capability off: the person at
+    /// the Mac turns on only what they want.
+    private func applyPendingLink() {
+        guard let link = manager.pendingJoinLink else { return }
+        roomURL = link.room.canonicalURL
+        if let name = link.roomName ?? link.room.suggestedName { label = name }
+        allowTerminal = false
+        allowScreen = false
+        allowInteractiveControl = false
+        autoApproveRemoteControl = false
+        autoJoin = false
+        errorMessage = nil
     }
 }

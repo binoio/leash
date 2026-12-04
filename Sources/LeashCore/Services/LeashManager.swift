@@ -11,6 +11,9 @@ public final class LeashManager: ObservableObject {
     @Published public var rooms: [JoinedRoomConfig]
     @Published public private(set) var connections: [String: RoomConnection] = [:]
     @Published public var showingJoinRoomSheet: Bool = false
+    /// A room opened from a leash:// link, waiting for the person to review it.
+    @Published public var pendingJoinLink: LeashJoinLink?
+    @Published public var linkErrorMessage: String?
     /// Rooms the owner closed: their cards fade out, then they are removed.
     @Published public private(set) var fadingRoomIDs: Set<String> = []
     public static let closedRoomFadeSeconds: Double = 3
@@ -74,6 +77,23 @@ public final class LeashManager: ObservableObject {
         keepAwakeWhenJoined = enabled
         persist()
         updateSleepAssertion()
+    }
+
+    /// Handles leash://join?room=<guest link>. Never joins by itself: it opens the
+    /// Join sheet pre-filled with every capability off.
+    public func handleIncomingURL(_ url: URL) {
+        do {
+            pendingJoinLink = try LeashJoinLink.parse(url)
+            linkErrorMessage = nil
+        } catch {
+            pendingJoinLink = nil
+            linkErrorMessage = error.localizedDescription
+        }
+        showingJoinRoomSheet = true
+    }
+
+    public func isJoined(roomId: String) -> Bool {
+        rooms.contains { $0.id == roomId }
     }
 
     public func joinRoom(

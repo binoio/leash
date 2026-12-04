@@ -228,4 +228,52 @@ final class LeashTests: XCTestCase {
         XCTAssertTrue(manager.fadingRoomIDs.isEmpty)
         XCTAssertTrue(store.load().rooms.isEmpty, "removal is persisted")
     }
+
+    func testLeashJoinLinkParsesGuestLinkAndRefusesUnsafeLinks() throws {
+        let guest = "https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc"
+        var comps = URLComponents()
+        comps.scheme = "leash"
+        comps.host = "join"
+        comps.queryItems = [URLQueryItem(name: "room", value: guest), URLQueryItem(name: "name", value: "Studio")]
+        let link = try LeashJoinLink.parse(comps.url!)
+        XCTAssertEqual(link.room.roomId, "Wj9X65EUE4rnCgD4MCbn3Q")
+        XCTAssertEqual(link.room.ownerFingerprint, "HJbQrn7w06l79ELc")
+        XCTAssertEqual(link.relayHost, "collar.example.com")
+        XCTAssertEqual(link.roomName, "Studio")
+        XCTAssertEqual(link.room.canonicalURL, guest)
+
+        func leash(_ room: String) -> URL {
+            var c = URLComponents()
+            c.scheme = "leash"
+            c.host = "join"
+            c.queryItems = [URLQueryItem(name: "room", value: room)]
+            return c.url!
+        }
+        // Owner pairing links must never travel through Leash.
+        XCTAssertThrowsError(try LeashJoinLink.parse(leash("https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#pair=K8XosCPHogjwqJAK4CrOWg.AAAA.BBBB")))
+        // Plain http only for a relay on this Mac.
+        XCTAssertThrowsError(try LeashJoinLink.parse(leash("http://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc")))
+        XCTAssertNoThrow(try LeashJoinLink.parse(leash("http://127.0.0.1:8799/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc")))
+        XCTAssertThrowsError(try LeashJoinLink.parse(URL(string: "leash://join")!))
+        XCTAssertThrowsError(try LeashJoinLink.parse(URL(string: "leash://other?room=x")!))
+    }
+
+    @MainActor
+    func testIncomingLinkOpensSheetWithoutJoining() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("leash-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let manager = LeashManager(store: LeashConfigStore(directory: dir))
+        var c = URLComponents()
+        c.scheme = "leash"
+        c.host = "join"
+        c.queryItems = [URLQueryItem(name: "room", value: "https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc")]
+        manager.handleIncomingURL(c.url!)
+        XCTAssertTrue(manager.showingJoinRoomSheet)
+        XCTAssertNotNil(manager.pendingJoinLink)
+        XCTAssertTrue(manager.rooms.isEmpty, "a link must never join by itself")
+
+        manager.handleIncomingURL(URL(string: "leash://join?room=nope")!)
+        XCTAssertNil(manager.pendingJoinLink)
+        XCTAssertNotNil(manager.linkErrorMessage)
+    }
 }

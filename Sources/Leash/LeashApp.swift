@@ -48,6 +48,13 @@ final class LeashAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             .store(in: &cancellables)
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first(where: { $0.scheme?.lowercased() == "leash" }) else { return }
+        showMainWindow()
+        NSApp.activate(ignoringOtherApps: true)
+        manager.handleIncomingURL(url)
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             showMainWindow()

@@ -25,7 +25,7 @@ Native macOS companion app for [Collar](https://github.com/mabino/collar). Join 
 ## Usage Example
 
 1. Launch **Leash** and grant **Screen Recording** (for screen viewing) and **Accessibility** (for mouse/keyboard control).
-2. Click **Join Room** and paste a Collar room link (e.g. `https://collar.example.com/r/<roomId>#<secret>.<ownerFp>`).
+2. In the Collar room on this Mac, choose **Connect Leash → Open in Leash** from the room menu. Leash opens its Join sheet with the room filled in and every capability off. Check the relay and owner key, turn on what you want, and click **Join Room**. You can also click **Join Room** in Leash and paste a Collar room link (e.g. `https://collar.example.com/r/<roomId>#<secret>.<ownerFp>`). Leash only needs the guest link, never an owner pairing link.
 3. Choose **Terminal**, **Screen**, **Interactive Control**, and **Auto-Approve Authorized Devices** (or uncheck Auto-Approve to require a local macOS confirmation prompt).
 4. To control the Mac from another browser, open the Collar guest link there and select **Your devices → Request owner access**. Enter its code on the owner browser and grant access for an hour, a day, or until revoked. Leash checks the grant when handling delegated commands, including input to a running session. Expiry or revocation returns the browser to guest viewing.
 5. Open the room from your phone or browser and tap the **Terminal** or **Screen** icon in the room header.

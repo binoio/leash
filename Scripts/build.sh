@@ -88,6 +88,17 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
   <string>14.0</string>
   <key>LSUIElement</key>
   <false/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>io.binoio.Leash.join</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>leash</string>
+      </array>
+    </dict>
+  </array>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSScreenCaptureUsageDescription</key>
