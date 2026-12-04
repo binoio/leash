@@ -6,6 +6,28 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.2.0</title>
+            <pubDate>Thu, 03 Dec 2026 20:36:21 -0500</pubDate>
+            <sparkle:version>1.2.0</sparkle:version>
+            <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.2.0</title></head>
+  <body>
+    <h2>Leash 1.2.0</h2>
+    <ul>
+      <li><strong>Time-Limited Operator Devices</strong>: Owners can approve another browser to control a room for an hour, a day, or until revoked. Leash checks the current owner-signed grant before starting a session and on every input. When a grant expires or is revoked, that browser goes back to guest viewing.</li>
+      <li><strong>Auto-Approve Authorized Devices</strong>: The per-room <em>Auto-Approve Owner</em> toggle is renamed. It now covers the owner and any operator devices that currently hold a grant.</li>
+      <li>Delegated control needs a Collar relay and web client that support device access.</li>
+    </ul>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.0/Leash-1.2.0.zip" length="4021368" type="application/octet-stream" sparkle:edSignature="hil7ngcQU+sDmhWdmwaeReQyJyataC/fu3/GAfxxTX+SqUN81qsi0siOYZCiBlWRY8Jl8jhvWwE4dV2XXCU8Bg=="/>
+        </item>
+        <item>
             <title>1.1.0</title>
             <pubDate>Sun, 29 Nov 2026 16:23:48 -0500</pubDate>
             <sparkle:version>1.1.0</sparkle:version>
