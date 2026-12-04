@@ -370,4 +370,112 @@ final class LeashTests: XCTestCase {
         XCTAssertEqual(json["accessMode"] as? String, "invite")
         XCTAssertEqual(json["member"] as? Bool, true)
     }
+
+    func testV2EnvelopesNeedBothSignatures() throws {
+        guard PQ.isSupported else { throw XCTSkip("ML-DSA-65 needs macOS 26") }
+        let identity = try CollarIdentity.generateV2()
+        XCTAssertTrue(identity.isV2)
+        XCTAssertEqual(identity.kid, try PQ.kid(edPub: identity.pubKey, pqPub: identity.pqPub!))
+        XCTAssertEqual(identity.fingerprint, identity.kid)
+        let roomId = "Q4DBx8-qTt2qK8H1j4Hl7g"
+        let secret = CollarCrypto.randomBase64URL(byteCount: 32)
+        let env = try CollarCrypto.encryptAndSign(roomId: roomId, roomSecret: secret, identity: identity, payload: ["kind": "say", "text": "pq"])
+        XCTAssertEqual(env.senderKid, identity.kid)
+        XCTAssertNotNil(env.pqSignature)
+        let keys = (ed: identity.pubKey, pq: identity.pqPub!)
+        let dec = try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: secret, envelope: env, v2Room: true, senderKeys: keys)
+        XCTAssertEqual(dec.senderFingerprint, identity.kid)
+        XCTAssertEqual(dec.senderId, identity.kid)
+
+        var stripped = env
+        stripped.pqSignature = nil
+        XCTAssertThrowsError(try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: secret, envelope: stripped, v2Room: true, senderKeys: keys))
+        let other = try CollarIdentity.generateV2()
+        XCTAssertThrowsError(try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: secret, envelope: env, v2Room: true,
+                                                               senderKeys: (identity.pubKey, other.pqPub!)))
+        // An Ed25519-only envelope is refused in a v2 room.
+        let v1 = CollarIdentity(pubKey: identity.pubKey, privSeed: identity.privSeed, fingerprint: "x")
+        let downgraded = try CollarCrypto.encryptAndSign(roomId: roomId, roomSecret: secret, identity: v1, payload: ["kind": "say"])
+        XCTAssertThrowsError(try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: secret, envelope: downgraded, v2Room: true, senderKeys: keys))
+
+        let token = try identity.authToken(roomId: roomId)
+        XCTAssertEqual(token.split(separator: ".").count, 4)
+    }
+
+    /// Cross-implementation check against a real relay (noble ML-DSA) when COLLAR_TEST_RELAY is set.
+    @MainActor
+    func testV2RoomInteropWithRelay() async throws {
+        guard let relay = ProcessInfo.processInfo.environment["COLLAR_TEST_RELAY"] else {
+            throw XCTSkip("Set COLLAR_TEST_RELAY to run against a local Collar relay")
+        }
+        guard PQ.isSupported else { throw XCTSkip("ML-DSA-65 needs macOS 26") }
+        func send(_ path: String, _ body: [String: Any]? = nil, auth: String? = nil) async throws -> (Int, [String: Any]) {
+            var req = URLRequest(url: URL(string: relay + path)!)
+            if let body {
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            }
+            if let auth { req.setValue(auth, forHTTPHeaderField: "X-Collar-Auth") }
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            return ((resp as! HTTPURLResponse).statusCode, (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:])
+        }
+        // The relay computes the kid with its own (JavaScript) code: it must match CryptoKit's.
+        let owner = try CollarIdentity.generateV2()
+        let (created, room) = try await send("/api/rooms", ["ownerPubKey": owner.pubKey, "ownerPqPub": owner.pqPub!, "accessMode": "invite"])
+        XCTAssertEqual(created, 201)
+        XCTAssertEqual(room["ownerFingerprint"] as? String, owner.kid)
+        XCTAssertEqual(room["keyVersion"] as? Int, 2)
+        let roomId = room["id"] as! String
+        let secret = CollarCrypto.randomBase64URL(byteCount: 32)
+
+        // Owner-signed invite (CryptoKit ML-DSA verified by the relay).
+        let token = CollarCrypto.randomBase64URL(byteCount: 24)
+        let issued = Int64(Date().timeIntervalSince1970 * 1000)
+        let hash = Base64URL.encode(Data(SHA256.hash(data: Data(token.utf8))))
+        let invite = "collar-invite-v1|\(roomId)|\(CollarCrypto.randomBase64URL(byteCount: 16))|\(hash)|\(issued)|\(issued + 3_600_000)"
+        let invited = try await send("/api/rooms/\(roomId)/invites", try owner.signedBody(invite)).0
+        XCTAssertEqual(invited, 201)
+        var unsigned = try owner.signedBody(invite.replacingOccurrences(of: "\(issued + 3_600_000)", with: "\(issued + 3_500_000)"))
+        unsigned["pqSignature"] = nil
+        let refused = try await send("/api/rooms/\(roomId)/invites", unsigned).0
+        XCTAssertEqual(refused, 403, "Ed25519 alone is refused")
+
+        // Leash joins with the invite, connects, and announces itself with a hybrid-signed envelope.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("leash-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let manager = LeashManager(store: LeashConfigStore(directory: dir))
+        try await manager.joinRoom(rawURL: "\(relay)/r/\(roomId)#\(secret).\(owner.kid!).\(token)", label: "", hostName: "Leash (PQ Test)",
+                                   allowTerminal: false, allowScreen: false, allowInteractiveControl: false, autoApproveRemoteControl: false)
+        let mac = try XCTUnwrap(manager.rooms.first?.identity)
+        XCTAssertTrue(mac.isV2)
+        for _ in 0..<50 where manager.connections[roomId]?.state != .connected {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(manager.connections[roomId]?.state, .connected)
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        // The relay stored Leash's envelope; the owner (hybrid auth) reads it and verifies both halves.
+        let (status, hist) = try await send("/api/rooms/\(roomId)/messages", auth: try owner.authToken(roomId: roomId))
+        XCTAssertEqual(status, 200)
+        let messages = try JSONDecoder().decode([CollarEnvelope].self, from: JSONSerialization.data(withJSONObject: hist["messages"] ?? []))
+        let fromMac = try XCTUnwrap(messages.first { $0.senderKid == mac.kid })
+        let dec = try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: secret, envelope: fromMac, v2Room: true,
+                                                   senderKeys: (mac.pubKey, mac.pqPub!))
+        XCTAssertEqual(dec.payload["kind"] as? String, "join")
+
+        // A hybrid owner grant for the Mac's kid verifies in DeviceAccessSnapshot.
+        let grantId = CollarCrypto.randomBase64URL(byteCount: 16)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let grant = "collar-access-v1|\(roomId)|\(mac.kid!)|1|\(now - 1000)|0|operator|\(grantId)"
+        let granted = try await send("/api/rooms/\(roomId)/device-access", try owner.signedBody(grant)).0
+        XCTAssertEqual(granted, 201)
+        var snapReq = URLRequest(url: URL(string: "\(relay)/api/rooms/\(roomId)/device-access?subject=\(mac.kid!)")!)
+        snapReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let (snapData, _) = try await URLSession.shared.data(for: snapReq)
+        let snapshot = try JSONDecoder().decode(DeviceAccessSnapshot.self, from: snapData)
+        XCTAssertTrue(snapshot.permits(room: roomId, ownerFingerprint: owner.kid!, subject: mac.kid!, grantID: grantId,
+                                       signedAt: Double(now), now: Double(now)))
+        manager.disconnect(roomId: roomId)
+    }
 }

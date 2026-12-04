@@ -49,12 +49,20 @@ public enum Base64URL {
 public struct CollarIdentity: Codable, Equatable, Sendable {
     public let pubKey: String      // 32-byte raw Ed25519 public key (base64url)
     public let privSeed: String    // 32-byte raw Ed25519 private key (base64url)
-    public let fingerprint: String // First 12 bytes of SHA-256(rawPubKey) (base64url, 16 chars)
+    public let fingerprint: String // v1: first 12 bytes of SHA-256(rawPubKey) (16 chars); v2: the kid (43 chars)
+    /// Version-2 (post-quantum) identities only: ML-DSA-65 seed and public key, and the kid.
+    public var pqSeed: String? = nil
+    public var pqPub: String? = nil
+    public var kid: String? = nil
 
-    public init(pubKey: String, privSeed: String, fingerprint: String) {
+    public init(pubKey: String, privSeed: String, fingerprint: String,
+                pqSeed: String? = nil, pqPub: String? = nil, kid: String? = nil) {
         self.pubKey = pubKey
         self.privSeed = privSeed
         self.fingerprint = fingerprint
+        self.pqSeed = pqSeed
+        self.pqPub = pqPub
+        self.kid = kid
     }
 
     public static func generate() -> CollarIdentity {
@@ -85,15 +93,23 @@ public struct CollarIdentity: Codable, Equatable, Sendable {
     /// `X-Collar-Auth` value proving this key to the relay (fresh for two minutes).
     public func authToken(roomId: String, now: Date = Date()) throws -> String {
         let ts = String(Int64(now.timeIntervalSince1970 * 1000))
-        return "\(pubKey).\(ts).\(try signStatement("collar-auth-v1|\(roomId)|\(ts)"))"
+        let sig = try hybridSign(Data("collar-auth-v1|\(roomId)|\(ts)".utf8))
+        if let kid, let pq = sig.pqSignature { return "\(kid).\(ts).\(sig.signature).\(pq)" }
+        return "\(pubKey).\(ts).\(sig.signature)"
     }
 
     /// Request body redeeming a single-use invite token for this key.
     public func redeemBody(roomId: String, inviteToken: String, now: Date = Date()) throws -> [String: String] {
         let ts = String(Int64(now.timeIntervalSince1970 * 1000))
         let tokenHash = Base64URL.encode(Data(SHA256.hash(data: Data(inviteToken.utf8))))
-        let signature = try signStatement("collar-redeem-v1|\(roomId)|\(tokenHash)|\(pubKey)|\(ts)")
-        return ["token": inviteToken, "subject": pubKey, "ts": ts, "signature": signature]
+        let sig = try hybridSign(Data("collar-redeem-v1|\(roomId)|\(tokenHash)|\(id)|\(ts)".utf8))
+        var body = ["token": inviteToken, "subject": id, "ts": ts, "signature": sig.signature]
+        if let pq = sig.pqSignature, let pqPub {
+            body["pqSignature"] = pq
+            body["ed"] = pubKey
+            body["pq"] = pqPub
+        }
+        return body
     }
 }
 
@@ -187,6 +203,9 @@ public struct CollarEnvelope: Codable, Sendable {
     public let iv: String
     public let senderPubKey: String
     public let signature: String
+    /// Version-2 rooms: the sender's kid and the ML-DSA-65 half of the hybrid signature.
+    public var senderKid: String? = nil
+    public var pqSignature: String? = nil
     public let notify: Bool
     public let createdAt: Int64?
 
@@ -199,9 +218,13 @@ public struct CollarEnvelope: Codable, Sendable {
         iv: String,
         senderPubKey: String,
         signature: String,
+        senderKid: String? = nil,
+        pqSignature: String? = nil,
         notify: Bool,
         createdAt: Int64? = nil
     ) {
+        self.senderKid = senderKid
+        self.pqSignature = pqSignature
         self.seq = seq
         self.id = id
         self.roomId = roomId
@@ -219,6 +242,8 @@ public struct DecryptedEnvelope {
     public let payload: [String: Any]
     public let senderFingerprint: String
     public let envelope: CollarEnvelope
+    /// The id statements use for this sender: kid (v2 rooms) or Ed25519 key (v1 rooms).
+    public var senderId: String { senderFingerprint.count == 43 ? senderFingerprint : envelope.senderPubKey }
 }
 
 public enum CollarCrypto {
@@ -234,14 +259,16 @@ public enum CollarCrypto {
     }
 
     public static func formatFingerprint(_ fp: String) -> String {
+        // v2 kids are 43 characters: show the first 20, grouped, as the web client does.
+        let shown = fp.count > 16 ? String(fp.prefix(20)) : fp
         var chunks: [String] = []
-        var idx = fp.startIndex
-        while idx < fp.endIndex {
-            let end = fp.index(idx, offsetBy: 4, limitedBy: fp.endIndex) ?? fp.endIndex
-            chunks.append(String(fp[idx..<end]))
+        var idx = shown.startIndex
+        while idx < shown.endIndex {
+            let end = shown.index(idx, offsetBy: 4, limitedBy: shown.endIndex) ?? shown.endIndex
+            chunks.append(String(shown[idx..<end]))
             idx = end
         }
-        return chunks.joined(separator: " ")
+        return chunks.joined(separator: " ") + (fp.count > 16 ? " …" : "")
     }
 
     public static func randomBase64URL(byteCount: Int) -> String {
@@ -291,9 +318,7 @@ public enum CollarCrypto {
         let ciphertext = Base64URL.encode(combined)
 
         let digest = envelopeDigest(roomId: roomId, iv: iv, ciphertext: ciphertext)
-        let privKey = try identity.signingKey()
-        let sigData = try privKey.signature(for: digest)
-        let signature = Base64URL.encode(sigData)
+        let sig = try identity.hybridSign(digest)
 
         return CollarEnvelope(
             id: randomBase64URL(byteCount: 12),
@@ -302,7 +327,9 @@ public enum CollarCrypto {
             ciphertext: ciphertext,
             iv: iv,
             senderPubKey: identity.pubKey,
-            signature: signature,
+            signature: sig.signature,
+            senderKid: identity.isV2 ? identity.kid : nil,
+            pqSignature: sig.pqSignature,
             notify: notify
         )
     }
@@ -310,7 +337,9 @@ public enum CollarCrypto {
     public static func verifyAndDecrypt(
         roomId: String,
         roomSecret: String,
-        envelope: CollarEnvelope
+        envelope: CollarEnvelope,
+        v2Room: Bool = false,
+        senderKeys: (ed: String, pq: String)? = nil
     ) throws -> DecryptedEnvelope {
         let rawPub = try Base64URL.decode(envelope.senderPubKey)
         let sig = try Base64URL.decode(envelope.signature)
@@ -322,6 +351,14 @@ public enum CollarCrypto {
         let digest = envelopeDigest(roomId: roomId, iv: envelope.iv, ciphertext: envelope.ciphertext)
         guard pubKey.isValidSignature(sig, for: digest) else {
             throw CollarCryptoError.invalidSignature
+        }
+        // v2 rooms: the sender is named by kid and the ML-DSA-65 half must verify too.
+        if v2Room {
+            guard let kid = envelope.senderKid, PQ.isKid(kid), let pqSig = envelope.pqSignature,
+                  let keys = senderKeys, keys.ed == envelope.senderPubKey,
+                  PQ.verify(pqPub: keys.pq, signature: pqSig, data: digest) else {
+                throw CollarCryptoError.invalidSignature
+            }
         }
 
         let key = try deriveRoomKey(roomSecret: roomSecret, roomId: roomId)
@@ -341,7 +378,7 @@ public enum CollarCrypto {
         guard let obj = try JSONSerialization.jsonObject(with: plain) as? [String: Any] else {
             throw CollarCryptoError.decryptionFailed
         }
-        let fp = computeFingerprint(rawPubKeyData: rawPub)
+        let fp = v2Room ? (envelope.senderKid ?? "") : computeFingerprint(rawPubKeyData: rawPub)
         return DecryptedEnvelope(payload: obj, senderFingerprint: fp, envelope: envelope)
     }
 }

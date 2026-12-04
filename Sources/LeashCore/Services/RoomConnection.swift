@@ -50,6 +50,9 @@ public final class RoomConnection: ObservableObject {
     private var terminalApprovals = SessionApprovals()
     private var screenApprovals = SessionApprovals()
     private let replayGuard = ReplayGuard(ttl: 600)
+    /// v2 rooms: public keys by kid, accepted only when they hash to that kid.
+    private var keyCache: [String: (ed: String, pq: String)] = [:]
+    private var isV2Room: Bool { PQ.isKid(config.ownerFingerprint) }
     private let urlSession: URLSession
 
     public init(config: JoinedRoomConfig) {
@@ -239,13 +242,43 @@ public final class RoomConnection: ObservableObject {
     /// Best effort: the room is removed locally either way.
     private func relinquishMembership() async {
         let ts = String(Int64(Date().timeIntervalSince1970 * 1000))
-        let statement = "collar-relinquish-v1|\(config.id)|\(config.identity.pubKey)|leave|\(ts)"
-        guard let signature = try? config.identity.signStatement(statement),
+        let statement = "collar-relinquish-v1|\(config.id)|\(config.identity.id)|leave|\(ts)"
+        guard let body = try? config.identity.signedBody(statement),
               let url = URL(string: "\(config.origin)/api/rooms/\(config.id)/relinquish") else { return }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["statement": statement, "signature": signature])
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await urlSession.data(for: req)
+    }
+
+    /// Public keys for a kid from the relay, accepted only if they hash to that kid.
+    private func resolveKeys(_ kid: String) async -> (ed: String, pq: String)? {
+        if let cached = keyCache[kid] { return cached }
+        if config.identity.isV2, kid == config.identity.kid, let pq = config.identity.pqPub {
+            return (config.identity.pubKey, pq)
+        }
+        guard var comps = URLComponents(string: "\(config.origin)/api/rooms/\(config.id)/keys") else { return nil }
+        comps.queryItems = [URLQueryItem(name: "kid", value: kid)]
+        guard let url = comps.url,
+              let (data, _) = try? await urlSession.data(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5)),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let keys = json["keys"] as? [[String: Any]],
+              let entry = keys.first(where: { $0["kid"] as? String == kid }),
+              let ed = entry["ed"] as? String, let pq = entry["pq"] as? String,
+              (try? PQ.kid(edPub: ed, pqPub: pq)) == kid else { return nil }
+        keyCache[kid] = (ed, pq)
+        return (ed, pq)
+    }
+
+    /// v2 rooms: publish this Mac's public keys so others can verify its messages (idempotent).
+    private func registerKeys() async {
+        guard isV2Room, let body = try? config.identity.keyRegistrationBody(roomId: config.id),
+              let url = URL(string: "\(config.origin)/api/rooms/\(config.id)/keys") else { return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         _ = try? await urlSession.data(for: req)
     }
 
@@ -288,6 +321,16 @@ public final class RoomConnection: ObservableObject {
             }
             if let fp = json["ownerFingerprint"] as? String, fp != config.ownerFingerprint {
                 throw CollarCryptoError.invalidSignature
+            }
+            if isV2Room {
+                // Pin: the owner's two public keys must hash to the kid in the room link.
+                guard PQ.isSupported, config.identity.isV2,
+                      let ed = json["ownerPubKey"] as? String, let pq = json["ownerPqPub"] as? String,
+                      (try? PQ.kid(edPub: ed, pqPub: pq)) == config.ownerFingerprint else {
+                    throw CollarCryptoError.invalidRoomURL(PQ.isSupported ? "Owner keys do not match the room link." : PQ.unsupportedMessage)
+                }
+                keyCache[config.ownerFingerprint] = (ed, pq)
+                await registerKeys()
             }
         }
         return true
@@ -386,10 +429,17 @@ public final class RoomConnection: ObservableObject {
               let envelope = try? JSONDecoder().decode(CollarEnvelope.self, from: envData) else { return }
 
         guard replayGuard.accept(envelope.signature) else { return }
+        var senderKeys: (ed: String, pq: String)? = nil
+        if isV2Room {
+            guard let kid = envelope.senderKid, PQ.isKid(kid), let keys = await resolveKeys(kid) else { return }
+            senderKeys = keys
+        }
         guard let dec = try? CollarCrypto.verifyAndDecrypt(
             roomId: config.id,
             roomSecret: config.roomSecret,
-            envelope: envelope
+            envelope: envelope,
+            v2Room: isV2Room,
+            senderKeys: senderKeys
         ) else { return }
 
         if dec.senderFingerprint == config.identity.fingerprint { return }
@@ -520,7 +570,7 @@ public final class RoomConnection: ObservableObject {
         guard let grantID = dec.payload["grantId"] as? String, grantID.count == 22,
               let signedAt = dec.payload["ts"] as? Double,
               var url = URLComponents(string: "\(config.origin)/api/rooms/\(config.id)/device-access") else { return false }
-        url.queryItems = [URLQueryItem(name: "subject", value: dec.envelope.senderPubKey)]
+        url.queryItems = [URLQueryItem(name: "subject", value: dec.senderId)]
         guard let endpoint = url.url else { return false }
         let request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3)
         do {
@@ -530,7 +580,7 @@ public final class RoomConnection: ObservableObject {
                   (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
             let policy = try JSONDecoder().decode(DeviceAccessSnapshot.self, from: data)
             return policy.permits(room: config.id, ownerFingerprint: config.ownerFingerprint,
-                                  subject: dec.envelope.senderPubKey, grantID: grantID, signedAt: signedAt, now: now)
+                                  subject: dec.senderId, grantID: grantID, signedAt: signedAt, now: now)
         } catch { return false }
     }
 
@@ -539,7 +589,7 @@ public final class RoomConnection: ObservableObject {
     /// Approval for input is per sender key: a device that attaches to a session
     /// started by someone else is asked about before its first input is accepted.
     private func inputApproved(_ kind: SessionKind, dec: DecryptedEnvelope, sessionId: String) async -> Bool {
-        let sender = dec.envelope.senderPubKey
+        let sender = dec.senderId
         let auto = config.autoApproveRemoteControl
         let decision = kind == .terminal
             ? terminalApprovals.decide(sender: sender, autoApprove: auto)
@@ -624,7 +674,7 @@ public final class RoomConnection: ObservableObject {
             try session.start(shellPath: config.shellPath)
             terminalSession = session
             terminalApprovals = SessionApprovals()
-            terminalApprovals.record(dec.envelope.senderPubKey, approved: true)
+            terminalApprovals.record(dec.senderId, approved: true)
             terminalActive = true
             lastEventDescription = "Terminal live (\(mode.uppercased()))"
             await sendStatus("\(config.hostName) started a shared terminal (\(mode == "rw" ? "interactive" : "read-only"))")
@@ -706,7 +756,7 @@ public final class RoomConnection: ObservableObject {
 
         screenSession = session
         screenApprovals = SessionApprovals()
-        screenApprovals.record(dec.envelope.senderPubKey, approved: true)
+        screenApprovals.record(dec.senderId, approved: true)
         screenActive = true
         lastEventDescription = "Screen share live (\(mode.uppercased()))"
         await sendStatus("\(config.hostName) started screen sharing (\(mode == "rw" ? "interactive" : "read-only"))")

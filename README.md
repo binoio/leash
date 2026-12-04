@@ -7,6 +7,7 @@ Native macOS companion app for [Collar](https://github.com/mabino/collar). Join 
 - **100% Native Swift**: Uses `CryptoKit` (Ed25519 + HKDF-SHA256 + AES-256-GCM), Darwin `forkpty()`, `ScreenCaptureKit`, `CGEvent`, and `URLSessionWebSocketTask`—no Node.js or Python required.
 - **Native macOS Privacy Grants**: Guides you through granting **Screen Recording** and **Accessibility** directly to `Leash.app`, with live status monitoring.
 - **Multi-Room & Flexible Modes**: Stay connected to multiple Collar rooms simultaneously, toggle **Dock & Menu Bar** or **Menu Bar Only**, and configure per-room capabilities (**Terminal**, **Screen**, **Interactive Control**, and **Auto-Approve Authorized Devices**).
+- **Post-Quantum Rooms**: In Collar rooms created with post-quantum keys, Leash signs and verifies with Ed25519 + ML-DSA-65 (CryptoKit, macOS 26+) and requires both signatures on every message and grant. On older macOS, Leash keeps working in earlier rooms.
 - **Owner-Pinned Security**: Leash checks the room's pinned owner or an operator device with a current owner-signed grant before starting a session or accepting input. Replayed and stale frames are rejected.
 
 ## Quick Start

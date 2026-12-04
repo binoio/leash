@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.3.0</title></head>
+  <body>
+    <h2>Leash 1.3.0</h2>
+    <ul>
+      <li><strong>Post-quantum rooms</strong>: Collar rooms created from now on use hybrid keys, Ed25519 plus ML-DSA-65 (FIPS 204). Leash signs with both and accepts a message, grant or command only when both signatures verify.</li>
+      <li><strong>Full-length owner pin</strong>: Post-quantum room links pin the owner by a 256-bit key id, which Leash checks on every connection.</li>
+      <li>Post-quantum rooms need macOS 26 or later. On earlier macOS, Leash keeps working in existing rooms.</li>
+    </ul>
+  </body>
+</html>

@@ -136,7 +136,11 @@ public final class LeashManager: ObservableObject {
     ) async throws {
         let parsed = try ParsedRoomLink.parse(rawURL)
         // Keep this Mac's key for a room it already joined; a new room gets a new key.
-        let identity = rooms.first(where: { $0.id == parsed.roomId })?.identity ?? CollarIdentity.generate()
+        // v2 rooms (43-character owner kid) need a post-quantum hybrid key (macOS 26+).
+        let v2 = PQ.isKid(parsed.ownerFingerprint)
+        if v2, !PQ.isSupported { throw CollarCryptoError.invalidRoomURL(PQ.unsupportedMessage) }
+        let existing = rooms.first(where: { $0.id == parsed.roomId })?.identity
+        let identity = try existing.flatMap { v2 && !$0.isV2 ? nil : $0 } ?? (v2 ? CollarIdentity.generateV2() : CollarIdentity.generate())
         if let token = parsed.inviteToken {
             try await Self.redeemInvite(origin: parsed.origin, roomId: parsed.roomId, identity: identity, token: token)
         }
