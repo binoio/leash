@@ -36,6 +36,32 @@ final class LeashTests: XCTestCase {
         XCTAssertThrowsError(try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: roomSecret, envelope: tampered))
     }
 
+    func testOperatorAuthorizationBindsOwnerRoomDeviceGrantAndTime() throws {
+        let owner = CollarIdentity.generate()
+        let subject = CollarIdentity.generate().pubKey
+        let grantID = CollarCrypto.randomBase64URL(byteCount: 16)
+        let now = 1_800_000_000_000.0
+        func snapshot(role: String = "operator", signer: CollarIdentity? = nil) throws -> DeviceAccessSnapshot {
+            let statement = ["collar-access-v1", "room", subject, "1", "1799999999000", "1800000001000", role, grantID].joined(separator: "|")
+            let sig = try (signer ?? owner).signingKey().signature(for: Data(statement.utf8))
+            return DeviceAccessSnapshot(owner: owner.pubKey, records: [.init(statement: statement, signature: Base64URL.encode(sig))])
+        }
+        let grant = try snapshot()
+        func permits(_ policy: DeviceAccessSnapshot, room: String = "room", key: String? = nil,
+                     id: String? = nil, time: Double? = nil, signedAt: Double? = nil) -> Bool {
+            policy.permits(room: room, ownerFingerprint: owner.fingerprint, subject: key ?? subject,
+                           grantID: id ?? grantID, signedAt: signedAt ?? now, now: time ?? now)
+        }
+        XCTAssertTrue(permits(grant))
+        XCTAssertFalse(permits(grant, room: "another-room"))
+        XCTAssertFalse(permits(grant, key: owner.pubKey))
+        XCTAssertFalse(permits(grant, id: "old-grant"))
+        XCTAssertFalse(permits(grant, signedAt: now - 2000))
+        XCTAssertFalse(permits(grant, time: now + 1000))
+        XCTAssertFalse(permits(try snapshot(role: "revoked")))
+        XCTAssertFalse(permits(try snapshot(signer: CollarIdentity.generate())))
+    }
+
     func testParseRoomLinks() throws {
         let link = try ParsedRoomLink.parse("https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc")
         XCTAssertEqual(link.origin, "https://collar.example.com")

@@ -171,7 +171,7 @@ private struct RoomCardView: View {
                     Toggle("Terminal", isOn: binding(\.allowTerminal))
                     Toggle("Screen", isOn: binding(\.allowScreen))
                     Toggle("Interactive Control", isOn: binding(\.allowInteractiveControl))
-                    Toggle("Auto-Approve Owner", isOn: binding(\.autoApproveRemoteControl))
+                    Toggle("Auto-Approve Authorized Devices", isOn: binding(\.autoApproveRemoteControl))
                     Toggle("Auto-Join", isOn: binding(\.autoJoin))
                         .help("Connect to this room automatically when Leash launches")
                     Spacer()
@@ -240,7 +240,7 @@ private struct JoinRoomSheet: View {
             Text("Join Collar Room")
                 .font(.title3.weight(.semibold))
 
-            Text("Paste a Collar room link (e.g. https://collar.example.com/r/…#secret.ownerFingerprint). Only the pinned room owner can start or control Terminal and Screen sessions.")
+            Text("Paste a Collar room link (e.g. https://collar.example.com/r/…#secret.ownerFingerprint). The owner and devices approved by the owner can use the sessions you enable.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -267,8 +267,8 @@ private struct JoinRoomSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Allow Remote Terminal (native PTY shell)", isOn: $allowTerminal)
                     Toggle("Allow Remote Screen Share (ScreenCaptureKit)", isOn: $allowScreen)
-                    Toggle("Allow Interactive Remote Control (owner keyboard & pointer)", isOn: $allowInteractiveControl)
-                    Toggle("Auto-approve remote control requests from room owner", isOn: $autoApproveRemoteControl)
+                    Toggle("Allow Interactive Remote Control (authorized keyboard & pointer)", isOn: $allowInteractiveControl)
+                    Toggle("Auto-approve remote control requests from authorized devices", isOn: $autoApproveRemoteControl)
                     Toggle("Auto-join this room when Leash launches", isOn: $autoJoin)
                 }
                 .padding(6)

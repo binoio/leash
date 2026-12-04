@@ -289,6 +289,7 @@ public final class RoomConnection: ObservableObject {
             "hostId": config.identity.fingerprint,
             "hostName": config.hostName,
             "capabilities": [
+                "deviceAccess": true,
                 "term": config.allowTerminal,
                 "screen": config.allowScreen,
                 "rw": config.allowInteractiveControl
@@ -390,27 +391,31 @@ public final class RoomConnection: ObservableObject {
             return
         }
 
-        // All remote control actions strictly require the pinned [owner] key
-        guard isOwner else { return }
+        let terminalAction = ["term_in", "term_resize"].contains(kind)
+        let hostAction = ["host_start_term", "host_stop_term", "host_start_screen", "host_stop_screen"].contains(kind)
+        guard terminalAction || hostAction || kind == "screen_input",
+              (isOwner || (event == (terminalAction ? "term" : "screen") &&
+                           dec.payload["ts"] is Double)),
+              await permitsControl(dec) else { return }
 
         let targetHost = dec.payload["hostId"] as? String
-        let hostMatches = (targetHost == nil || targetHost == config.identity.fingerprint)
+        let hostMatches = ((isOwner && targetHost == nil) || targetHost == config.identity.fingerprint)
 
         switch kind {
         case "host_start_term":
             if hostMatches && config.allowTerminal {
-                await startTerminalIfApproved()
+                await startTerminalIfApproved(dec)
             }
         case "host_stop_term":
             if hostMatches { stopTerminal() }
         case "host_start_screen":
             if hostMatches && config.allowScreen {
-                await startScreenIfApproved()
+                await startScreenIfApproved(dec)
             }
         case "host_stop_screen":
             if hostMatches { stopScreen() }
         case "term_in":
-            guard event == "term",
+            guard config.allowInteractiveControl, event == "term",
                   let t = terminalSession,
                   t.mode == "rw",
                   (dec.payload["sessionId"] as? String) == t.sessionId,
@@ -418,7 +423,7 @@ public final class RoomConnection: ObservableObject {
                   let bytes = Data(base64Encoded: b64) else { return }
             t.writeInput(bytes)
         case "term_resize":
-            guard event == "term",
+            guard config.allowInteractiveControl, event == "term",
                   let t = terminalSession,
                   t.mode == "rw",
                   (dec.payload["sessionId"] as? String) == t.sessionId else { return }
@@ -426,7 +431,7 @@ public final class RoomConnection: ObservableObject {
             let rows = (dec.payload["rows"] as? Int) ?? Int((dec.payload["rows"] as? Double) ?? 30)
             t.resize(cols: cols, rows: rows)
         case "screen_input":
-            guard event == "screen",
+            guard config.allowInteractiveControl, event == "screen",
                   let s = screenSession,
                   s.mode == "rw",
                   (dec.payload["sessionId"] as? String) == s.sessionId else { return }
@@ -437,6 +442,26 @@ public final class RoomConnection: ObservableObject {
     }
 
     // MARK: - Terminal & Screen Lifecycle
+
+    private func permitsControl(_ dec: DecryptedEnvelope) async -> Bool {
+        guard shouldRun, state.isOnline else { return false }
+        if dec.senderFingerprint == config.ownerFingerprint { return true }
+        guard let grantID = dec.payload["grantId"] as? String, grantID.count == 22,
+              let signedAt = dec.payload["ts"] as? Double,
+              var url = URLComponents(string: "\(config.origin)/api/rooms/\(config.id)/device-access") else { return false }
+        url.queryItems = [URLQueryItem(name: "subject", value: dec.envelope.senderPubKey)]
+        guard let endpoint = url.url else { return false }
+        let request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3)
+        do {
+            let (data, response) = try await urlSession.data(for: request)
+            let now = Date().timeIntervalSince1970 * 1000
+            guard shouldRun, state.isOnline, !Task.isCancelled, abs(now - signedAt) <= 120000,
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+            let policy = try JSONDecoder().decode(DeviceAccessSnapshot.self, from: data)
+            return policy.permits(room: config.id, ownerFingerprint: config.ownerFingerprint,
+                                  subject: dec.envelope.senderPubKey, grantID: grantID, signedAt: signedAt, now: now)
+        } catch { return false }
+    }
 
     private func confirmLocalApproval(title: String, detail: String) -> Bool {
         if config.autoApproveRemoteControl { return true }
@@ -450,14 +475,15 @@ public final class RoomConnection: ObservableObject {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    private func startTerminalIfApproved() async {
+    private func startTerminalIfApproved(_ dec: DecryptedEnvelope) async {
         guard terminalSession == nil else { return }
         let mode = config.allowInteractiveControl ? "rw" : "ro"
         let approved = confirmLocalApproval(
             title: "Allow remote terminal?",
-            detail: "Room '\(config.label)' owner requested a \(mode == "rw" ? "interactive" : "read-only") terminal on this Mac."
+            detail: "Room '\(config.label)' device \(CollarCrypto.formatFingerprint(dec.senderFingerprint)) requested a \(mode == "rw" ? "interactive" : "read-only") terminal on this Mac."
         )
-        guard approved else { return }
+        guard approved, await permitsControl(dec), config.allowTerminal, terminalSession == nil,
+              mode == (config.allowInteractiveControl ? "rw" : "ro") else { return }
 
         let title = "\(config.hostName) — \(URL(fileURLWithPath: config.shellPath).lastPathComponent)"
         let session = NativeTerminalSession(
@@ -515,14 +541,15 @@ public final class RoomConnection: ObservableObject {
         terminalActive = false
     }
 
-    private func startScreenIfApproved() async {
+    private func startScreenIfApproved(_ dec: DecryptedEnvelope) async {
         guard screenSession == nil else { return }
         let mode = config.allowInteractiveControl ? "rw" : "ro"
         let approved = confirmLocalApproval(
             title: "Allow remote screen share?",
-            detail: "Room '\(config.label)' owner requested \(mode == "rw" ? "interactive screen control" : "read-only screen viewing") on this Mac."
+            detail: "Room '\(config.label)' device \(CollarCrypto.formatFingerprint(dec.senderFingerprint)) requested \(mode == "rw" ? "interactive screen control" : "read-only screen viewing") on this Mac."
         )
-        guard approved else { return }
+        guard approved, await permitsControl(dec), config.allowScreen, screenSession == nil,
+              mode == (config.allowInteractiveControl ? "rw" : "ro") else { return }
 
         let title = "\(config.hostName) — Screen"
         let session = NativeScreenShareSession(
