@@ -175,4 +175,25 @@ final class LeashTests: XCTestCase {
         wait(for: [exp], timeout: 5.0)
         XCTAssertTrue(output.contains("LEASH_PTY_OK"), "Expected LEASH_PTY_OK in output, got: \(output)")
     }
+
+    func testSessionApprovalsArePerSenderAndResetWhenAutoApproveTurnsOff() {
+        var ledger = SessionApprovals()
+        // Starter approved; a second device attaching must be asked.
+        ledger.record("starter", approved: true)
+        XCTAssertEqual(ledger.decide(sender: "starter", autoApprove: false), .allow)
+        XCTAssertEqual(ledger.decide(sender: "operator", autoApprove: false), .ask)
+        XCTAssertEqual(ledger.decide(sender: "operator", autoApprove: true), .allow)
+
+        // Only one prompt per sender while it is open; later input is dropped.
+        ledger.beginAsking("operator")
+        XCTAssertEqual(ledger.decide(sender: "operator", autoApprove: false), .pending)
+        ledger.record("operator", approved: false)
+        XCTAssertEqual(ledger.decide(sender: "operator", autoApprove: false), .deny)
+
+        // Turning auto-approve off forgets every earlier answer.
+        ledger.record("operator", approved: true)
+        ledger.revokeAll()
+        XCTAssertEqual(ledger.decide(sender: "starter", autoApprove: false), .ask)
+        XCTAssertEqual(ledger.decide(sender: "operator", autoApprove: false), .ask)
+    }
 }

@@ -43,6 +43,8 @@ public final class RoomConnection: ObservableObject {
 
     private var terminalSession: NativeTerminalSession?
     private var screenSession: NativeScreenShareSession?
+    private var terminalApprovals = SessionApprovals()
+    private var screenApprovals = SessionApprovals()
     private let replayGuard = ReplayGuard(ttl: 600)
     private let urlSession: URLSession
 
@@ -54,6 +56,10 @@ public final class RoomConnection: ObservableObject {
     }
 
     public func updateConfig(_ newConfig: JoinedRoomConfig) {
+        if config.autoApproveRemoteControl && !newConfig.autoApproveRemoteControl {
+            terminalApprovals.revokeAll()
+            screenApprovals.revokeAll()
+        }
         self.config = newConfig
         if !newConfig.allowTerminal { stopTerminal() }
         if !newConfig.allowScreen { stopScreen() }
@@ -420,13 +426,17 @@ public final class RoomConnection: ObservableObject {
                   t.mode == "rw",
                   (dec.payload["sessionId"] as? String) == t.sessionId,
                   let b64 = dec.payload["data"] as? String,
-                  let bytes = Data(base64Encoded: b64) else { return }
+                  let bytes = Data(base64Encoded: b64),
+                  await inputApproved(.terminal, dec: dec, sessionId: t.sessionId),
+                  terminalSession === t else { return }
             t.writeInput(bytes)
         case "term_resize":
             guard config.allowInteractiveControl, event == "term",
                   let t = terminalSession,
                   t.mode == "rw",
-                  (dec.payload["sessionId"] as? String) == t.sessionId else { return }
+                  (dec.payload["sessionId"] as? String) == t.sessionId,
+                  await inputApproved(.terminal, dec: dec, sessionId: t.sessionId),
+                  terminalSession === t else { return }
             let cols = (dec.payload["cols"] as? Int) ?? Int((dec.payload["cols"] as? Double) ?? 100)
             let rows = (dec.payload["rows"] as? Int) ?? Int((dec.payload["rows"] as? Double) ?? 30)
             t.resize(cols: cols, rows: rows)
@@ -434,7 +444,9 @@ public final class RoomConnection: ObservableObject {
             guard config.allowInteractiveControl, event == "screen",
                   let s = screenSession,
                   s.mode == "rw",
-                  (dec.payload["sessionId"] as? String) == s.sessionId else { return }
+                  (dec.payload["sessionId"] as? String) == s.sessionId,
+                  await inputApproved(.screen, dec: dec, sessionId: s.sessionId),
+                  screenSession === s else { return }
             NativeScreenShareSession.dispatchInput(dec.payload)
         default:
             break
@@ -461,6 +473,40 @@ public final class RoomConnection: ObservableObject {
             return policy.permits(room: config.id, ownerFingerprint: config.ownerFingerprint,
                                   subject: dec.envelope.senderPubKey, grantID: grantID, signedAt: signedAt, now: now)
         } catch { return false }
+    }
+
+    private enum SessionKind { case terminal, screen }
+
+    /// Approval for input is per sender key: a device that attaches to a session
+    /// started by someone else is asked about before its first input is accepted.
+    private func inputApproved(_ kind: SessionKind, dec: DecryptedEnvelope, sessionId: String) async -> Bool {
+        let sender = dec.envelope.senderPubKey
+        let auto = config.autoApproveRemoteControl
+        let decision = kind == .terminal
+            ? terminalApprovals.decide(sender: sender, autoApprove: auto)
+            : screenApprovals.decide(sender: sender, autoApprove: auto)
+        switch decision {
+        case .allow: return true
+        case .deny, .pending: return false
+        case .ask: break
+        }
+        if kind == .terminal { terminalApprovals.beginAsking(sender) } else { screenApprovals.beginAsking(sender) }
+        let what = kind == .terminal ? "type into the shared terminal" : "control the shared screen"
+        let allowed = confirmLocalApproval(
+            title: kind == .terminal ? "Allow terminal input?" : "Allow screen control?",
+            detail: "Room '\(config.label)' device \(CollarCrypto.formatFingerprint(dec.senderFingerprint)) wants to \(what) on this Mac."
+        )
+        // The session may have ended or been replaced while the prompt was open.
+        let current = kind == .terminal ? terminalSession?.sessionId : screenSession?.sessionId
+        guard current == sessionId else { return false }
+        if kind == .terminal {
+            terminalApprovals.record(sender, approved: allowed)
+        } else {
+            screenApprovals.record(sender, approved: allowed)
+        }
+        // The prompt may have stayed open for a while: check the grant again.
+        guard allowed else { return false }
+        return await permitsControl(dec)
     }
 
     private func confirmLocalApproval(title: String, detail: String) -> Bool {
@@ -504,6 +550,7 @@ public final class RoomConnection: ObservableObject {
                     guard let self else { return }
                     let sid = self.terminalSession?.sessionId ?? ""
                     self.terminalSession = nil
+                    self.terminalApprovals = SessionApprovals()
                     self.terminalActive = false
                     if !sid.isEmpty {
                         await self.sendTermFrame(["kind": "term_end", "sessionId": sid, "exitCode": Int(code)])
@@ -517,6 +564,8 @@ public final class RoomConnection: ObservableObject {
         do {
             try session.start(shellPath: config.shellPath)
             terminalSession = session
+            terminalApprovals = SessionApprovals()
+            terminalApprovals.record(dec.envelope.senderPubKey, approved: true)
             terminalActive = true
             lastEventDescription = "Terminal live (\(mode.uppercased()))"
             await sendStatus("\(config.hostName) started a shared terminal (\(mode == "rw" ? "interactive" : "read-only"))")
@@ -538,6 +587,7 @@ public final class RoomConnection: ObservableObject {
         guard let t = terminalSession else { return }
         t.stop()
         terminalSession = nil
+        terminalApprovals = SessionApprovals()
         terminalActive = false
     }
 
@@ -584,6 +634,7 @@ public final class RoomConnection: ObservableObject {
                     guard let self else { return }
                     let sid = self.screenSession?.sessionId ?? ""
                     self.screenSession = nil
+                    self.screenApprovals = SessionApprovals()
                     self.screenActive = false
                     if !sid.isEmpty {
                         await self.sendScreenFrame(["kind": "screen_end", "sessionId": sid])
@@ -595,6 +646,8 @@ public final class RoomConnection: ObservableObject {
         )
 
         screenSession = session
+        screenApprovals = SessionApprovals()
+        screenApprovals.record(dec.envelope.senderPubKey, approved: true)
         screenActive = true
         lastEventDescription = "Screen share live (\(mode.uppercased()))"
         await sendStatus("\(config.hostName) started screen sharing (\(mode == "rw" ? "interactive" : "read-only"))")
@@ -613,6 +666,7 @@ public final class RoomConnection: ObservableObject {
         guard let s = screenSession else { return }
         s.stop()
         screenSession = nil
+        screenApprovals = SessionApprovals()
         screenActive = false
     }
 }
