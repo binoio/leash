@@ -88,8 +88,13 @@ public struct MainView: View {
                 ForEach(manager.rooms) { room in
                     if let conn = manager.connections[room.id] {
                         RoomCardView(manager: manager, connection: conn)
+                            .opacity(manager.fadingRoomIDs.contains(room.id) ? 0 : 1)
+                            .animation(.easeIn(duration: LeashManager.closedRoomFadeSeconds)
+                                .delay(0.5), value: manager.fadingRoomIDs.contains(room.id))
+                            .transition(.opacity)
                     }
                 }
+                .animation(.easeInOut(duration: 0.3), value: manager.rooms.map(\.id))
             }
         }
     }

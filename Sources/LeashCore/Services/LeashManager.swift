@@ -11,6 +11,9 @@ public final class LeashManager: ObservableObject {
     @Published public var rooms: [JoinedRoomConfig]
     @Published public private(set) var connections: [String: RoomConnection] = [:]
     @Published public var showingJoinRoomSheet: Bool = false
+    /// Rooms the owner closed: their cards fade out, then they are removed.
+    @Published public private(set) var fadingRoomIDs: Set<String> = []
+    public static let closedRoomFadeSeconds: Double = 3
 
     public let permissions = PermissionsManager()
     public let loginItem = LoginItemManager()
@@ -32,6 +35,8 @@ public final class LeashManager: ObservableObject {
             registerConnection(conn, for: room.id)
             if room.autoJoin {
                 conn.connect()
+            } else {
+                Task { await conn.refreshClosedState() }
             }
         }
         updateSleepAssertion()
@@ -165,9 +170,27 @@ public final class LeashManager: ObservableObject {
         connections[roomId] = conn
         connectionCancellables[roomId] = conn.$state
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] state in
                 self?.updateSleepAssertion()
+                if state == .roomClosed { self?.fadeOutClosedRoom(roomId) }
             }
+    }
+
+    func fadeOutClosedRoom(_ roomId: String) {
+        guard !fadingRoomIDs.contains(roomId) else { return }
+        fadingRoomIDs.insert(roomId)
+        Task { [weak self] in
+            // Leave the red "Room Closed" card up briefly, then fade, then remove.
+            try? await Task.sleep(nanoseconds: UInt64((Self.closedRoomFadeSeconds + 0.5) * 1_000_000_000))
+            guard let self, self.fadingRoomIDs.contains(roomId) else { return }
+            self.connections[roomId]?.disconnect()
+            self.connections.removeValue(forKey: roomId)
+            self.connectionCancellables.removeValue(forKey: roomId)
+            self.rooms.removeAll { $0.id == roomId }
+            self.fadingRoomIDs.remove(roomId)
+            self.persist()
+            self.updateSleepAssertion()
+        }
     }
 
     private func updateSleepAssertion() {

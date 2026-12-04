@@ -90,6 +90,16 @@ public final class RoomConnection: ObservableObject {
         state = .disconnected
     }
 
+    /// Checks the relay once without connecting, so a room closed while Leash
+    /// was not connected to it is noticed too. Network errors are ignored.
+    public func refreshClosedState() async {
+        guard !shouldRun, state != .roomClosed else { return }
+        if let open = try? await verifyRoomMetadata(), !open, !shouldRun {
+            state = .roomClosed
+            lastEventDescription = "Room closed by owner"
+        }
+    }
+
     public func leaveRoom() async {
         stopTerminal()
         stopScreen()

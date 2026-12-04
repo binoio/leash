@@ -196,4 +196,36 @@ final class LeashTests: XCTestCase {
         XCTAssertEqual(ledger.decide(sender: "starter", autoApprove: false), .ask)
         XCTAssertEqual(ledger.decide(sender: "operator", autoApprove: false), .ask)
     }
+
+    @MainActor
+    func testClosedRoomFadesThenIsRemovedAndForgotten() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("leash-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LeashConfigStore(directory: dir)
+        let room = JoinedRoomConfig(
+            id: "Wj9X65EUE4rnCgD4MCbn3Q",
+            origin: "http://127.0.0.1:9",
+            roomSecret: "K8XosCPHogjwqJAK4CrOWg",
+            ownerFingerprint: "HJbQrn7w06l79ELc",
+            label: "Closed",
+            hostName: "Leash (Test)",
+            allowTerminal: true,
+            allowScreen: true,
+            allowInteractiveControl: true,
+            autoApproveRemoteControl: true
+        )
+        store.save(LeashStoreData(presentationMode: .dockOnly, hasCompletedOnboarding: true, keepAwakeWhenJoined: false, rooms: [room]))
+        let manager = LeashManager(store: store)
+        XCTAssertEqual(manager.rooms.count, 1)
+
+        manager.fadeOutClosedRoom(room.id)
+        XCTAssertTrue(manager.fadingRoomIDs.contains(room.id))
+        XCTAssertEqual(manager.rooms.count, 1, "card stays while it fades")
+
+        try await Task.sleep(nanoseconds: UInt64((LeashManager.closedRoomFadeSeconds + 1) * 1_000_000_000))
+        XCTAssertTrue(manager.rooms.isEmpty)
+        XCTAssertNil(manager.connections[room.id])
+        XCTAssertTrue(manager.fadingRoomIDs.isEmpty)
+        XCTAssertTrue(store.load().rooms.isEmpty, "removal is persisted")
+    }
 }
