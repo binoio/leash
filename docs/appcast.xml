@@ -6,6 +6,26 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.2.2</title>
+            <pubDate>Thu, 03 Dec 2026 21:32:36 -0500</pubDate>
+            <sparkle:version>1.2.2</sparkle:version>
+            <sparkle:shortVersionString>1.2.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.2.2</title></head>
+  <body>
+    <h2>Leash 1.2.2</h2>
+    <ul>
+      <li><strong>Closed rooms clean themselves up</strong>: When the owner closes a room, its card shows Room Closed, fades out, and is removed from Leash. Leash also checks rooms that are not connected when it launches, so a room closed while Leash was quit or disconnected is removed too.</li>
+    </ul>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.2/Leash-1.2.2.zip" length="4034971" type="application/octet-stream" sparkle:edSignature="b7nZSMmurtnxB9gHxuLxVqz+Fm0sgoTKCQgL5Dqgn2rSe0oxqfZ8DJKyZzAWwUvFWU0n7woXcW1ps2FuSc5XDw=="/>
+        </item>
+        <item>
             <title>1.2.1</title>
             <pubDate>Thu, 03 Dec 2026 21:15:49 -0500</pubDate>
             <sparkle:version>1.2.1</sparkle:version>
@@ -47,27 +67,6 @@
 </html>
 ]]></description>
             <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.0/Leash-1.2.0.zip" length="4021368" type="application/octet-stream" sparkle:edSignature="hil7ngcQU+sDmhWdmwaeReQyJyataC/fu3/GAfxxTX+SqUN81qsi0siOYZCiBlWRY8Jl8jhvWwE4dV2XXCU8Bg=="/>
-        </item>
-        <item>
-            <title>1.1.0</title>
-            <pubDate>Sun, 29 Nov 2026 16:23:48 -0500</pubDate>
-            <sparkle:version>1.1.0</sparkle:version>
-            <sparkle:shortVersionString>1.1.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<!doctype html>
-<html lang="en">
-  <head><meta charset="utf-8" /><title>Leash 1.1.0</title></head>
-  <body>
-    <h2>Leash 1.1.0</h2>
-    <ul>
-      <li><strong>Launch at Login</strong>: New setting in Settings → General to start Leash automatically when you log in. Off by default.</li>
-      <li><strong>Per-Room Auto-Join</strong>: Mark any remembered room as Auto-Join to have Leash connect to it on launch. Off by default for every room, including rooms joined with 1.0.0.</li>
-    </ul>
-  </body>
-</html>
-]]></description>
-            <enclosure url="https://github.com/binoio/leash/releases/download/v1.1.0/Leash-1.1.0.zip" length="4007048" type="application/octet-stream" sparkle:edSignature="28By9a/dpjc4CGrZpq6VrwSALykjIPgjI6Hj9Ft9vAETa56njPLf80onPIh/k34FU5G2yqd/xzsTQESYTxuKBA=="/>
         </item>
     </channel>
 </rss>
