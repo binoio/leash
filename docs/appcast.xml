@@ -6,6 +6,28 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.3.0</title>
+            <pubDate>Fri, 04 Dec 2026 06:09:53 -0500</pubDate>
+            <sparkle:version>1.3.0</sparkle:version>
+            <sparkle:shortVersionString>1.3.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.3.0</title></head>
+  <body>
+    <h2>Leash 1.3.0</h2>
+    <ul>
+      <li><strong>Post-quantum rooms</strong>: Collar rooms created from now on use hybrid keys, Ed25519 plus ML-DSA-65 (FIPS 204). Leash signs with both and accepts a message, grant or command only when both signatures verify.</li>
+      <li><strong>Full-length owner pin</strong>: Post-quantum room links pin the owner by a 256-bit key id, which Leash checks on every connection.</li>
+      <li>Post-quantum rooms need macOS 26 or later. On earlier macOS, Leash keeps working in existing rooms.</li>
+    </ul>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.3.0/Leash-1.3.0.zip" length="4092613" type="application/octet-stream" sparkle:edSignature="HOcVHxDJD6GUfGbuZIGdaDYevERrrEar6FmRdegSSrst2z431PxunjLPGD1fH/KbgUwpGjmyI0vIpX3bMFw6CA=="/>
+        </item>
+        <item>
             <title>1.2.4</title>
             <pubDate>Thu, 03 Dec 2026 22:13:21 -0500</pubDate>
             <sparkle:version>1.2.4</sparkle:version>
@@ -49,26 +71,6 @@
 </html>
 ]]></description>
             <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.3/Leash-1.2.3.zip" length="4049189" type="application/octet-stream" sparkle:edSignature="9Fm6zlrUjydDaM+SHz2g+giqu0JYQPugOktQuipL8hJBuDolpYLf4WuUMaEdVv20cFNkLmR9jWs05wrmGP1CAw=="/>
-        </item>
-        <item>
-            <title>1.2.2</title>
-            <pubDate>Thu, 03 Dec 2026 21:32:36 -0500</pubDate>
-            <sparkle:version>1.2.2</sparkle:version>
-            <sparkle:shortVersionString>1.2.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<!doctype html>
-<html lang="en">
-  <head><meta charset="utf-8" /><title>Leash 1.2.2</title></head>
-  <body>
-    <h2>Leash 1.2.2</h2>
-    <ul>
-      <li><strong>Closed rooms clean themselves up</strong>: When the owner closes a room, its card shows Room Closed, fades out, and is removed from Leash. Leash also checks rooms that are not connected when it launches, so a room closed while Leash was quit or disconnected is removed too.</li>
-    </ul>
-  </body>
-</html>
-]]></description>
-            <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.2/Leash-1.2.2.zip" length="4034971" type="application/octet-stream" sparkle:edSignature="b7nZSMmurtnxB9gHxuLxVqz+Fm0sgoTKCQgL5Dqgn2rSe0oxqfZ8DJKyZzAWwUvFWU0n7woXcW1ps2FuSc5XDw=="/>
         </item>
     </channel>
 </rss>
