@@ -6,6 +6,28 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.2.3</title>
+            <pubDate>Thu, 03 Dec 2026 21:46:25 -0500</pubDate>
+            <sparkle:version>1.2.3</sparkle:version>
+            <sparkle:shortVersionString>1.2.3</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.2.3</title></head>
+  <body>
+    <h2>Leash 1.2.3</h2>
+    <ul>
+      <li><strong>Connect Leash from Collar</strong>: In a Collar room, choose Connect Leash → Open in Leash. Leash opens its Join sheet with the room filled in and shows the relay, room and owner key so you can check them. Requires the updated Collar web client.</li>
+      <li><strong>Links never join by themselves</strong>: A <code>leash://</code> link only fills in the Join sheet. Terminal, Screen, control, Auto-Approve and Auto-Join all start off, and nothing happens until you click Join Room. A room this Mac already joined offers Connect and keeps your settings.</li>
+      <li><strong>No owner key in Leash links</strong>: Leash only needs the guest link. It refuses links carrying an owner pairing link, and links to relays that are not https:// (except a relay on this Mac). Use Connect Leash instead of Pair a device as owner.</li>
+    </ul>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.3/Leash-1.2.3.zip" length="4049189" type="application/octet-stream" sparkle:edSignature="9Fm6zlrUjydDaM+SHz2g+giqu0JYQPugOktQuipL8hJBuDolpYLf4WuUMaEdVv20cFNkLmR9jWs05wrmGP1CAw=="/>
+        </item>
+        <item>
             <title>1.2.2</title>
             <pubDate>Thu, 03 Dec 2026 21:32:36 -0500</pubDate>
             <sparkle:version>1.2.2</sparkle:version>
@@ -45,28 +67,6 @@
 </html>
 ]]></description>
             <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.1/Leash-1.2.1.zip" length="4027211" type="application/octet-stream" sparkle:edSignature="fLg4/00rc8x6PP2DMlzwrJcu1XYqpf5gb9REsOqvJNpttxobatR/5MZtLl2NBL11750VYb9X3pzW+uJO6lwhAA=="/>
-        </item>
-        <item>
-            <title>1.2.0</title>
-            <pubDate>Thu, 03 Dec 2026 20:36:21 -0500</pubDate>
-            <sparkle:version>1.2.0</sparkle:version>
-            <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<!doctype html>
-<html lang="en">
-  <head><meta charset="utf-8" /><title>Leash 1.2.0</title></head>
-  <body>
-    <h2>Leash 1.2.0</h2>
-    <ul>
-      <li><strong>Time-Limited Operator Devices</strong>: Owners can approve another browser to control a room for an hour, a day, or until revoked. Leash checks the current owner-signed grant before starting a session and on every input. When a grant expires or is revoked, that browser goes back to guest viewing.</li>
-      <li><strong>Auto-Approve Authorized Devices</strong>: The per-room <em>Auto-Approve Owner</em> toggle is renamed. It now covers the owner and any operator devices that currently hold a grant.</li>
-      <li>Delegated control needs a Collar relay and web client that support device access.</li>
-    </ul>
-  </body>
-</html>
-]]></description>
-            <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.0/Leash-1.2.0.zip" length="4021368" type="application/octet-stream" sparkle:edSignature="hil7ngcQU+sDmhWdmwaeReQyJyataC/fu3/GAfxxTX+SqUN81qsi0siOYZCiBlWRY8Jl8jhvWwE4dV2XXCU8Bg=="/>
         </item>
     </channel>
 </rss>
