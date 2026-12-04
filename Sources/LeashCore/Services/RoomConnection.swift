@@ -44,6 +44,7 @@ public final class RoomConnection: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var shouldRun = false
     private var hasAnnouncedJoin = false
+    private var liveBackoff = LiveFrameBackoff()
 
     private var terminalSession: NativeTerminalSession?
     private var screenSession: NativeScreenShareSession?
@@ -181,7 +182,7 @@ public final class RoomConnection: ObservableObject {
                     return
                 }
                 self.state = .error(error.localizedDescription)
-                self.scheduleReconnect()
+                self.scheduleReconnect(after: LiveFrameBackoff.reconnectDelay(closeCode: self.wsTask?.closeCode.rawValue ?? 0))
             }
         }
     }
@@ -215,10 +216,10 @@ public final class RoomConnection: ObservableObject {
         }
     }
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(after seconds: TimeInterval = 3) {
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard let self, self.shouldRun, !Task.isCancelled else { return }
             self.state = .connecting
             self.startSocketLoop()
@@ -384,10 +385,12 @@ public final class RoomConnection: ObservableObject {
     }
 
     private func sendTermFrame(_ payload: [String: Any]) async {
+        guard liveBackoff.allows() else { return }
         await sendEnvelope(payload, type: "term", notify: false)
     }
 
     private func sendScreenFrame(_ payload: [String: Any]) async {
+        guard liveBackoff.allows() else { return }
         await sendEnvelope(payload, type: "screen", notify: false)
     }
 
@@ -413,6 +416,11 @@ public final class RoomConnection: ObservableObject {
         guard let data = text.data(using: .utf8),
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let event = raw["event"] as? String else { return }
+
+        if event == "error", let info = raw["data"] as? [String: Any] {
+            liveBackoff.note(relayError: info)
+            return
+        }
 
         if event == "room_closed" {
             shouldRun = false

@@ -4,6 +4,19 @@ import XCTest
 @testable import LeashCore
 
 final class LeashTests: XCTestCase {
+    func testLiveFrameBackoffHonoursRelayRetryAfter() {
+        var backoff = LiveFrameBackoff()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        XCTAssertTrue(backoff.allows(at: t0))
+        XCTAssertFalse(backoff.note(relayError: ["status": 403, "error": "Invite required"], at: t0))
+        XCTAssertTrue(backoff.allows(at: t0))
+        XCTAssertTrue(backoff.note(relayError: ["status": 429, "retryAfterMs": 1500], at: t0))
+        XCTAssertFalse(backoff.allows(at: t0.addingTimeInterval(1.4)))
+        XCTAssertTrue(backoff.allows(at: t0.addingTimeInterval(1.5)))
+        XCTAssertEqual(LiveFrameBackoff.reconnectDelay(closeCode: 1008), 30)
+        XCTAssertEqual(LiveFrameBackoff.reconnectDelay(closeCode: 1006), 3)
+    }
+
     func testCryptoEncryptSignAndVerifyRoundtrip() throws {
         let identity = CollarIdentity.generate()
         let roomId = "Q4DBx8-qTt2qK8H1j4Hl7g"
