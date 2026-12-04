@@ -6,6 +6,27 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.2.1</title>
+            <pubDate>Thu, 03 Dec 2026 21:15:49 -0500</pubDate>
+            <sparkle:version>1.2.1</sparkle:version>
+            <sparkle:shortVersionString>1.2.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.2.1</title></head>
+  <body>
+    <h2>Leash 1.2.1</h2>
+    <ul>
+      <li><strong>Approval for every controlling device</strong>: With Auto-Approve Authorized Devices off, Leash now asks before accepting input from each device. Before, a second device could join a running terminal or screen session and type without being asked. A device you deny is ignored until that session ends.</li>
+      <li><strong>Turning Auto-Approve off takes effect immediately</strong>: Earlier approvals for running sessions are forgotten, so every device is asked again on its next input.</li>
+    </ul>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.1/Leash-1.2.1.zip" length="4027211" type="application/octet-stream" sparkle:edSignature="fLg4/00rc8x6PP2DMlzwrJcu1XYqpf5gb9REsOqvJNpttxobatR/5MZtLl2NBL11750VYb9X3pzW+uJO6lwhAA=="/>
+        </item>
+        <item>
             <title>1.2.0</title>
             <pubDate>Thu, 03 Dec 2026 20:36:21 -0500</pubDate>
             <sparkle:version>1.2.0</sparkle:version>
@@ -47,31 +68,6 @@
 </html>
 ]]></description>
             <enclosure url="https://github.com/binoio/leash/releases/download/v1.1.0/Leash-1.1.0.zip" length="4007048" type="application/octet-stream" sparkle:edSignature="28By9a/dpjc4CGrZpq6VrwSALykjIPgjI6Hj9Ft9vAETa56njPLf80onPIh/k34FU5G2yqd/xzsTQESYTxuKBA=="/>
-        </item>
-        <item>
-            <title>1.0.0</title>
-            <pubDate>Sun, 29 Nov 2026 16:10:22 -0500</pubDate>
-            <sparkle:version>1.0.0</sparkle:version>
-            <sparkle:shortVersionString>1.0.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<!doctype html>
-<html lang="en">
-  <head><meta charset="utf-8" /><title>Leash 1.0.0</title></head>
-  <body>
-    <h2>Leash 1.0.0</h2>
-    <p>Initial public release of Leash, the native macOS companion app for Collar.</p>
-    <ul>
-      <li><strong>Multi-Room Support</strong>: Join one or more end-to-end encrypted Collar rooms with owner-pinned verification.</li>
-      <li><strong>Remote Terminal</strong>: Native Darwin PTY sharing with scrollback and resize support.</li>
-      <li><strong>Remote Screen Share &amp; Control</strong>: Native ScreenCaptureKit streaming with optional interactive input and per-room auto-approval.</li>
-      <li><strong>Flexible macOS Presence</strong>: Dock, Dock &amp; Menu Bar, or Menu Bar Only modes plus optional Keep Mac Awake while joined.</li>
-      <li><strong>Sparkle Auto-Updates</strong>: Automatic signed updates delivered via GitHub Releases.</li>
-    </ul>
-  </body>
-</html>
-]]></description>
-            <enclosure url="https://github.com/binoio/leash/releases/download/v1.0.0/Leash-1.0.0.zip" length="3998405" type="application/octet-stream" sparkle:edSignature="3MN6jKrF0bgCmwOpp6U82Qpogu+AcG9oDhUhy9YLz+WRmDGSR8WxXfXBEnIL1MBlg94Q7szS8aoET+3H+yeTCg=="/>
         </item>
     </channel>
 </rss>
