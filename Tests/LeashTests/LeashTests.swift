@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import LeashCore
@@ -275,5 +276,98 @@ final class LeashTests: XCTestCase {
         manager.handleIncomingURL(URL(string: "leash://join?room=nope")!)
         XCTAssertNil(manager.pendingJoinLink)
         XCTAssertNotNil(manager.linkErrorMessage)
+    }
+
+    func testInviteLinksCarryATokenOutsideTheCanonicalURL() throws {
+        let link = try ParsedRoomLink.parse("https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc.abcdefghijklmnopqrstuvwxyzABCDEF")
+        XCTAssertEqual(link.inviteToken, "abcdefghijklmnopqrstuvwxyzABCDEF")
+        XCTAssertEqual(link.canonicalURL, "https://collar.example.com/r/Wj9X65EUE4rnCgD4MCbn3Q#K8XosCPHogjwqJAK4CrOWg.HJbQrn7w06l79ELc")
+        XCTAssertNil(try ParsedRoomLink.parse(link.canonicalURL).inviteToken)
+
+        let identity = CollarIdentity.generate()
+        let token = try identity.authToken(roomId: "Wj9X65EUE4rnCgD4MCbn3Q")
+        let parts = token.split(separator: ".").map(String.init)
+        XCTAssertEqual(parts.count, 3)
+        XCTAssertEqual(parts[0], identity.pubKey)
+        let key = try Curve25519.Signing.PublicKey(rawRepresentation: Base64URL.decode(identity.pubKey))
+        XCTAssertTrue(key.isValidSignature(try Base64URL.decode(parts[2]), for: Data("collar-auth-v1|Wj9X65EUE4rnCgD4MCbn3Q|\(parts[1])".utf8)))
+    }
+
+    /// Runs against a real relay when COLLAR_TEST_RELAY is set (for example http://127.0.0.1:8799).
+    @MainActor
+    func testJoinsInviteOnlyRoomWithSingleUseInvite() async throws {
+        guard let relay = ProcessInfo.processInfo.environment["COLLAR_TEST_RELAY"] else {
+            throw XCTSkip("Set COLLAR_TEST_RELAY to run against a local Collar relay")
+        }
+        func post(_ path: String, _ body: [String: Any], auth: String? = nil) async throws -> (Int, [String: Any]) {
+            var req = URLRequest(url: URL(string: relay + path)!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let auth { req.setValue(auth, forHTTPHeaderField: "X-Collar-Auth") }
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            return ((resp as! HTTPURLResponse).statusCode, (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:])
+        }
+        let owner = CollarIdentity.generate()
+        let (created, room) = try await post("/api/rooms", ["ownerPubKey": owner.pubKey, "accessMode": "invite"])
+        XCTAssertEqual(created, 201)
+        let roomId = room["id"] as! String
+        let ownerFp = room["ownerFingerprint"] as! String
+        let secret = CollarCrypto.randomBase64URL(byteCount: 16)
+
+        let token = CollarCrypto.randomBase64URL(byteCount: 24)
+        let issued = Int64(Date().timeIntervalSince1970 * 1000)
+        let hash = Base64URL.encode(Data(SHA256.hash(data: Data(token.utf8))))
+        let statement = "collar-invite-v1|\(roomId)|\(CollarCrypto.randomBase64URL(byteCount: 16))|\(hash)|\(issued)|\(issued + 3_600_000)"
+        let (invited, _) = try await post("/api/rooms/\(roomId)/invites", ["statement": statement, "signature": try owner.signStatement(statement)])
+        XCTAssertEqual(invited, 201)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("leash-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let manager = LeashManager(store: LeashConfigStore(directory: dir))
+        let guestLink = "\(relay)/r/\(roomId)#\(secret).\(ownerFp)"
+
+        // The bare guest link joins locally but the relay will not admit it.
+        let other = LeashManager(store: LeashConfigStore(directory: dir.appendingPathComponent("other")))
+        try await manager.joinRoom(rawURL: "\(guestLink).\(token)", label: "", hostName: "Leash (Test)",
+                                   allowTerminal: false, allowScreen: false, allowInteractiveControl: false,
+                                   autoApproveRemoteControl: false)
+        let joined = try XCTUnwrap(manager.rooms.first)
+        func waitFor(_ m: LeashManager, _ expected: RoomConnectionState) async -> RoomConnectionState? {
+            for _ in 0..<50 {
+                if m.connections[roomId]?.state == expected { return expected }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            return m.connections[roomId]?.state
+        }
+        let connected = await waitFor(manager, .connected)
+        XCTAssertEqual(connected, .connected, "an invited Mac connects with its signed auth token")
+        manager.disconnect(roomId: roomId)
+
+        // A Mac with only the guest link is told it needs an invite and stops retrying.
+        let stranger = LeashManager(store: LeashConfigStore(directory: dir.appendingPathComponent("stranger")))
+        try await stranger.joinRoom(rawURL: guestLink, label: "", hostName: "Stranger",
+                                    allowTerminal: false, allowScreen: false, allowInteractiveControl: false,
+                                    autoApproveRemoteControl: false)
+        let refused = await waitFor(stranger, .needsInvite)
+        XCTAssertEqual(refused, .needsInvite)
+
+        // Single use: a second Mac cannot reuse the token.
+        do {
+            try await other.joinRoom(rawURL: "\(guestLink).\(token)", label: "", hostName: "Other",
+                                     allowTerminal: false, allowScreen: false, allowInteractiveControl: false,
+                                     autoApproveRemoteControl: false)
+            XCTFail("an invite must not work twice")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("already used"), error.localizedDescription)
+        }
+
+        // The relay now knows this Mac's key as a member.
+        var meta = URLRequest(url: URL(string: "\(relay)/api/rooms/\(roomId)")!)
+        meta.setValue(try joined.identity.authToken(roomId: roomId), forHTTPHeaderField: "X-Collar-Auth")
+        let (data, _) = try await URLSession.shared.data(for: meta)
+        let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        XCTAssertEqual(json["accessMode"] as? String, "invite")
+        XCTAssertEqual(json["member"] as? Bool, true)
     }
 }

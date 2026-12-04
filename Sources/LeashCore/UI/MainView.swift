@@ -113,6 +113,7 @@ private struct RoomCardView: View {
         case .connecting: return .orange
         case .disconnected: return .gray
         case .roomClosed, .kicked, .error: return .red
+        case .needsInvite: return .orange
         }
     }
 
@@ -242,6 +243,7 @@ private struct JoinRoomSheet: View {
     @State private var autoApproveRemoteControl: Bool = true
     @State private var autoJoin: Bool = false
     @State private var errorMessage: String?
+    @State private var joining = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -266,6 +268,9 @@ private struct JoinRoomSheet: View {
                         LabeledContent("Relay", value: link.relayHost)
                         LabeledContent("Room", value: link.roomName ?? link.room.suggestedName ?? link.room.roomId)
                         LabeledContent("Owner key", value: CollarCrypto.formatFingerprint(link.room.ownerFingerprint))
+                        if link.room.inviteToken != nil {
+                            LabeledContent("Access", value: "Single-use invite")
+                        }
                         Text(alreadyJoined
                              ? "This Mac has already joined this room. Connect keeps its current settings."
                              : "Only join rooms you own or trust. Whoever owns this room, and devices they approve, can use what you turn on below. Everything starts off.")
@@ -320,14 +325,25 @@ private struct JoinRoomSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(alreadyJoined ? "Connect" : "Join Room") {
+                Button(joining ? "Joining…" : (alreadyJoined ? "Connect" : "Join Room")) {
                     if alreadyJoined, let link = manager.pendingJoinLink {
-                        manager.connect(roomId: link.room.roomId)
-                        dismiss()
+                        joining = true
+                        Task { @MainActor in
+                            defer { joining = false }
+                            do {
+                                try await manager.rejoin(link: link)
+                                dismiss()
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
                         return
                     }
+                    joining = true
+                    Task { @MainActor in
+                    defer { joining = false }
                     do {
-                        try manager.joinRoom(
+                        try await manager.joinRoom(
                             rawURL: roomURL,
                             label: label,
                             hostName: hostName,
@@ -341,7 +357,9 @@ private struct JoinRoomSheet: View {
                     } catch {
                         errorMessage = error.localizedDescription
                     }
+                    }
                 }
+                .disabled(joining)
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(roomURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -362,7 +380,7 @@ private struct JoinRoomSheet: View {
     /// the Mac turns on only what they want.
     private func applyPendingLink() {
         guard let link = manager.pendingJoinLink else { return }
-        roomURL = link.room.canonicalURL
+        roomURL = link.room.canonicalURL + (link.room.inviteToken.map { ".\($0)" } ?? "")
         if let name = link.roomName ?? link.room.suggestedName { label = name }
         allowTerminal = false
         allowScreen = false

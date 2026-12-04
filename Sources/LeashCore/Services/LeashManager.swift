@@ -92,6 +92,34 @@ public final class LeashManager: ObservableObject {
         showingJoinRoomSheet = true
     }
 
+    /// Redeems a single-use invite so this Mac's key becomes a member of an invite-only room.
+    static func redeemInvite(origin: String, roomId: String, identity: CollarIdentity, token: String) async throws {
+        guard let url = URL(string: "\(origin)/api/rooms/\(roomId)/invites/redeem") else {
+            throw CollarCryptoError.invalidRoomURL("Invalid relay address.")
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: try identity.redeemBody(roomId: roomId, inviteToken: token))
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...201).contains(status) else {
+            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw CollarCryptoError.invalidRoomURL(message ?? "The relay did not accept this invite (HTTP \(status)). Ask the room owner for a new one.")
+        }
+    }
+
+    /// Reconnects a room this Mac already joined, redeeming the link's invite first
+    /// (for example after the owner removed this Mac and invited it again).
+    public func rejoin(link: LeashJoinLink) async throws {
+        guard let existing = rooms.first(where: { $0.id == link.room.roomId }) else { return }
+        if let token = link.room.inviteToken {
+            try await Self.redeemInvite(origin: existing.origin, roomId: existing.id, identity: existing.identity, token: token)
+        }
+        connections[existing.id]?.disconnect()
+        connections[existing.id]?.connect()
+    }
+
     public func isJoined(roomId: String) -> Bool {
         rooms.contains { $0.id == roomId }
     }
@@ -105,8 +133,13 @@ public final class LeashManager: ObservableObject {
         allowInteractiveControl: Bool,
         autoApproveRemoteControl: Bool,
         autoJoin: Bool = false
-    ) throws {
+    ) async throws {
         let parsed = try ParsedRoomLink.parse(rawURL)
+        // Keep this Mac's key for a room it already joined; a new room gets a new key.
+        let identity = rooms.first(where: { $0.id == parsed.roomId })?.identity ?? CollarIdentity.generate()
+        if let token = parsed.inviteToken {
+            try await Self.redeemInvite(origin: parsed.origin, roomId: parsed.roomId, identity: identity, token: token)
+        }
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanHost = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -131,6 +164,7 @@ public final class LeashManager: ObservableObject {
                 ownerFingerprint: parsed.ownerFingerprint,
                 label: cleanLabel.isEmpty ? (parsed.suggestedName ?? "Room \(parsed.roomId.prefix(8))") : cleanLabel,
                 hostName: cleanHost.isEmpty ? Self.defaultHostName : cleanHost,
+                identity: identity,
                 allowTerminal: allowTerminal,
                 allowScreen: allowScreen,
                 allowInteractiveControl: allowInteractiveControl,

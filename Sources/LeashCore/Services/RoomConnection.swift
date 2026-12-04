@@ -7,6 +7,7 @@ public enum RoomConnectionState: Equatable {
     case connected
     case roomClosed
     case kicked
+    case needsInvite
     case error(String)
 
     public var label: String {
@@ -16,6 +17,7 @@ public enum RoomConnectionState: Equatable {
         case .connected: return "Connected"
         case .roomClosed: return "Room Closed"
         case .kicked: return "Kicked"
+        case .needsInvite: return "Needs Invite"
         case .error(let msg): return "Error: \(msg)"
         }
     }
@@ -25,6 +27,8 @@ public enum RoomConnectionState: Equatable {
         return false
     }
 }
+
+struct NeedsInviteError: Error {}
 
 @MainActor
 public final class RoomConnection: ObservableObject {
@@ -107,6 +111,7 @@ public final class RoomConnection: ObservableObject {
             await sendStatus("\(config.hostName) left the room", kind: "leave")
             await sendPresence("offline")
         }
+        await relinquishMembership()
         disconnect()
     }
 
@@ -167,6 +172,11 @@ public final class RoomConnection: ObservableObject {
                 }
             } catch {
                 if !self.shouldRun || Task.isCancelled { return }
+                // 4003: the relay closed the socket because this key is no longer a member.
+                if error is NeedsInviteError || self.wsTask?.closeCode.rawValue == 4003 {
+                    self.markNeedsInvite()
+                    return
+                }
                 self.state = .error(error.localizedDescription)
                 self.scheduleReconnect()
             }
@@ -219,16 +229,51 @@ public final class RoomConnection: ObservableObject {
         comps.path = base.isEmpty ? "/ws" : "/\(base)/ws"
         comps.queryItems = [
             URLQueryItem(name: "room", value: config.id),
-            URLQueryItem(name: "after", value: "999999999")
+            URLQueryItem(name: "after", value: "999999999"),
+            URLQueryItem(name: "auth", value: try? config.identity.authToken(roomId: config.id))
         ]
         return comps.url
+    }
+
+    /// Gives up this Mac's membership (and any grant) on the relay, signed by its own key.
+    /// Best effort: the room is removed locally either way.
+    private func relinquishMembership() async {
+        let ts = String(Int64(Date().timeIntervalSince1970 * 1000))
+        let statement = "collar-relinquish-v1|\(config.id)|\(config.identity.pubKey)|leave|\(ts)"
+        guard let signature = try? config.identity.signStatement(statement),
+              let url = URL(string: "\(config.origin)/api/rooms/\(config.id)/relinquish") else { return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["statement": statement, "signature": signature])
+        _ = try? await urlSession.data(for: req)
+    }
+
+    /// Adds `X-Collar-Auth`, which invite-only rooms require from members.
+    private func authorize(_ request: inout URLRequest) {
+        if let token = try? config.identity.authToken(roomId: config.id) {
+            request.setValue(token, forHTTPHeaderField: "X-Collar-Auth")
+        }
+    }
+
+    /// Stops trying when an invite-only room no longer admits this Mac.
+    private func markNeedsInvite() {
+        shouldRun = false
+        stopTerminal()
+        stopScreen()
+        reconnectTask?.cancel()
+        heartbeatTask?.cancel()
+        state = .needsInvite
+        lastEventDescription = "This Mac is not a member of the room. Ask the owner for a new invite (Connect Leash)."
     }
 
     private func verifyRoomMetadata() async throws -> Bool {
         guard let url = URL(string: "\(config.origin)/api/rooms/\(config.id)") else {
             throw URLError(.badURL)
         }
-        let (data, response) = try await urlSession.data(from: url)
+        var metaRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
+        authorize(&metaRequest)
+        let (data, response) = try await urlSession.data(for: metaRequest)
         guard let http = response as? HTTPURLResponse else { return false }
         if http.statusCode == 404 || http.statusCode == 410 { return false }
         guard http.statusCode == 200 else {
@@ -238,6 +283,9 @@ public final class RoomConnection: ObservableObject {
         }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if (json["closed"] as? Bool) == true { return false }
+            if (json["accessMode"] as? String) == "invite", (json["member"] as? Bool) == false {
+                throw NeedsInviteError()
+            }
             if let fp = json["ownerFingerprint"] as? String, fp != config.ownerFingerprint {
                 throw CollarCryptoError.invalidSignature
             }
@@ -279,6 +327,7 @@ public final class RoomConnection: ObservableObject {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        authorize(&req)
         req.httpBody = try? JSONEncoder().encode(env)
         _ = try? await urlSession.data(for: req)
     }

@@ -76,6 +76,25 @@ public struct CollarIdentity: Codable, Equatable, Sendable {
     public var formattedFingerprint: String {
         CollarCrypto.formatFingerprint(fingerprint)
     }
+
+    /// Signs a '|'-separated statement (invites, membership, auth) with this key.
+    public func signStatement(_ statement: String) throws -> String {
+        Base64URL.encode(try signingKey().signature(for: Data(statement.utf8)))
+    }
+
+    /// `X-Collar-Auth` value proving this key to the relay (fresh for two minutes).
+    public func authToken(roomId: String, now: Date = Date()) throws -> String {
+        let ts = String(Int64(now.timeIntervalSince1970 * 1000))
+        return "\(pubKey).\(ts).\(try signStatement("collar-auth-v1|\(roomId)|\(ts)"))"
+    }
+
+    /// Request body redeeming a single-use invite token for this key.
+    public func redeemBody(roomId: String, inviteToken: String, now: Date = Date()) throws -> [String: String] {
+        let ts = String(Int64(now.timeIntervalSince1970 * 1000))
+        let tokenHash = Base64URL.encode(Data(SHA256.hash(data: Data(inviteToken.utf8))))
+        let signature = try signStatement("collar-redeem-v1|\(roomId)|\(tokenHash)|\(pubKey)|\(ts)")
+        return ["token": inviteToken, "subject": pubKey, "ts": ts, "signature": signature]
+    }
 }
 
 public struct ParsedRoomLink: Equatable, Sendable {
@@ -85,6 +104,8 @@ public struct ParsedRoomLink: Equatable, Sendable {
     public let ownerFingerprint: String
     public let canonicalURL: String
     public let suggestedName: String?
+    /// Single-use invite token from `#secret.ownerFp.token` links (never part of canonicalURL).
+    public var inviteToken: String? = nil
 
     public static func parse(_ raw: String) throws -> ParsedRoomLink {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -113,6 +134,7 @@ public struct ParsedRoomLink: Equatable, Sendable {
         let roomSecret: String
         let ownerFingerprint: String
         var suggestedName: String? = nil
+        var inviteToken: String? = nil
 
         if fragment.hasPrefix("pair=") {
             var q = URLComponents()
@@ -134,6 +156,9 @@ public struct ParsedRoomLink: Equatable, Sendable {
             }
             roomSecret = parts[0]
             ownerFingerprint = parts[1]
+            if parts.count >= 3, parts[2].range(of: "^[A-Za-z0-9_-]{22,64}$", options: .regularExpression) != nil {
+                inviteToken = parts[2]
+            }
         }
 
         let portSuffix = components.port.map { ":\($0)" } ?? ""
@@ -147,7 +172,8 @@ public struct ParsedRoomLink: Equatable, Sendable {
             roomSecret: roomSecret,
             ownerFingerprint: ownerFingerprint,
             canonicalURL: canonicalURL,
-            suggestedName: suggestedName
+            suggestedName: suggestedName,
+            inviteToken: inviteToken
         )
     }
 }
