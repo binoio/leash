@@ -87,7 +87,12 @@ public final class NativeScreenShareSession: NSObject, SCStreamOutput, SCStreamD
             return ended
         }
         Task { await self.stopStream() }
-        lock.withLock { encoder?.invalidate(); encoder = nil }
+        // Invalidate outside the lock: it waits for pending frames, whose callback takes the lock.
+        let enc: H264Encoder? = lock.withLock {
+            defer { encoder = nil }
+            return encoder
+        }
+        enc?.invalidate()
         if !alreadyEnded { onEnd() }
     }
 
@@ -220,10 +225,17 @@ public final class NativeScreenShareSession: NSObject, SCStreamOutput, SCStreamD
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         switch fmt {
         case .h264:
+            let w = CVPixelBufferGetWidth(pb) & ~1, h = CVPixelBufferGetHeight(pb) & ~1
+            // A different capture size needs a new encoder; retire the old one outside the lock
+            // (invalidating waits for pending frames, whose callback takes the lock).
+            let stale: H264Encoder? = lock.withLock {
+                guard let e = encoder, e.width != w || e.height != h else { return nil }
+                encoder = nil
+                return e
+            }
+            stale?.invalidate()
             let enc: H264Encoder? = lock.withLock {
-                let w = CVPixelBufferGetWidth(pb) & ~1, h = CVPixelBufferGetHeight(pb) & ~1
-                if let e = encoder, e.width == w, e.height == h { return e }
-                encoder?.invalidate()
+                if let e = encoder { return e }
                 encoder = try? H264Encoder(width: w, height: h, fps: fps, bitrate: bitrate) { [weak self] chunk in
                     guard let self else { return }
                     let seq: Int = self.lock.withLock {
