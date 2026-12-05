@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.4.0</title></head>
+  <body>
+    <h2>Leash 1.4.0</h2>
+    <ul>
+      <li><strong>Screen sharing works on detailed screens</strong>: frames are sized to fit the relay's limit (quality first, then width) and sent as raw bytes; large frames used to be dropped after uploading.</li>
+      <li><strong>Nothing is sent while nobody is watching</strong>: capture and upload pause until a viewer opens the share, then a fresh frame is sent at once.</li>
+      <li><strong>Much smaller live frames in post-quantum rooms</strong>: terminal and screen frames use a short-lived session key registered once with Leash's post-quantum identity; chat, approvals and remote input still carry both signatures.</li>
+      <li><strong>Fewer terminal updates</strong>: output is batched every 120 ms.</li>
+      <li><strong>Quieter when idle</strong>: Leash announces itself every 45 seconds instead of every 12.</li>
+    </ul>
+  </body>
+</html>

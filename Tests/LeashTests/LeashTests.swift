@@ -50,6 +50,79 @@ final class LeashTests: XCTestCase {
         XCTAssertThrowsError(try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: roomSecret, envelope: tampered))
     }
 
+    func testBin1PayloadLayout() throws {
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0x00, 0x01])
+        let plain = try CollarCrypto.encodePayload(["kind": "screen_frame", "sessionId": "s"], binary: jpeg)
+        XCTAssertEqual(plain[0], 0x01)
+        let n = Int(plain[1]) << 8 | Int(plain[2])
+        let header = try XCTUnwrap(JSONSerialization.jsonObject(with: plain.subdata(in: 3..<(3 + n))) as? [String: Any])
+        XCTAssertEqual(header["kind"] as? String, "screen_frame")
+        XCTAssertEqual(plain.subdata(in: (3 + n)..<plain.count), jpeg)
+        // Without bytes the plaintext stays plain JSON (what older viewers and Leash itself read).
+        XCTAssertEqual(try CollarCrypto.encodePayload(["kind": "x"]).first, UInt8(ascii: "{"))
+    }
+
+    func testLiveKeySignsOnlyHostFramesWithoutMLDSA() throws {
+        let identity = try CollarIdentity.generateV2()
+        let roomId = "Q4DBx8-qTt2qK8H1j4Hl7g"
+        let roomSecret = CollarCrypto.randomBase64URL(byteCount: 16)
+        let key = LiveKey()
+
+        let env = try CollarCrypto.encryptAndSign(roomId: roomId, roomSecret: roomSecret, identity: identity,
+            payload: ["kind": "term_out", "sessionId": "t"], type: "term", binary: Data("hi".utf8), liveKey: key, bulk: true)
+        XCTAssertNil(env.pqSignature, "live-key frames carry no ML-DSA signature")
+        XCTAssertEqual(env.senderPubKey, key.pubKey)
+        XCTAssertEqual(env.senderKid, identity.kid)
+        XCTAssertEqual(env.bulk, true)
+        let digest = Data(SHA256.hash(data: Data("\(roomId)\n\(env.iv)\n\(env.ciphertext)".utf8)))
+        XCTAssertTrue(key.privateKey.publicKey.isValidSignature(try Base64URL.decode(env.signature), for: digest))
+
+        // Remote input, chat and control are never signed by a live key.
+        for (kind, type) in [("term_in", "term"), ("screen_input", "screen"), ("say", "msg"), ("host_state", "screen")] {
+            XCTAssertThrowsError(try CollarCrypto.encryptAndSign(roomId: roomId, roomSecret: roomSecret, identity: identity,
+                payload: ["kind": kind], type: type, liveKey: key), kind)
+        }
+        // Leash itself never accepts a live-key envelope (input must carry both signatures).
+        XCTAssertThrowsError(try CollarCrypto.verifyAndDecrypt(roomId: roomId, roomSecret: roomSecret, envelope: env,
+            v2Room: true, senderKeys: (ed: identity.pubKey, pq: try XCTUnwrap(identity.pqPub))))
+    }
+
+    func testLiveKeyRegistrationIsHybridSigned() throws {
+        let identity = try CollarIdentity.generateV2()
+        let key = LiveKey(now: Date(timeIntervalSince1970: 1_800_000_000))
+        let body = try key.registrationBody(roomId: "room1234567890", identity: identity)
+        XCTAssertEqual(body["livePub"] as? String, key.pubKey)
+        XCTAssertEqual(body["expires"] as? Int64, key.issued + 12 * 3600 * 1000)
+        let statement = LiveKey.statement(roomId: "room1234567890", kid: try XCTUnwrap(identity.kid),
+                                          livePub: key.pubKey, issued: key.issued, expires: key.expires)
+        let pub = try Curve25519.Signing.PublicKey(rawRepresentation: try Base64URL.decode(identity.pubKey))
+        XCTAssertTrue(pub.isValidSignature(try Base64URL.decode(try XCTUnwrap(body["signature"] as? String)), for: Data(statement.utf8)))
+        XCTAssertNotNil(body["pqSignature"] as? String)
+        XCTAssertFalse(key.isFresh(at: Date(timeIntervalSince1970: 1_800_000_000 + 12 * 3600 - 300)))
+        XCTAssertTrue(key.isFresh(at: Date(timeIntervalSince1970: 1_800_000_000 + 3600)))
+    }
+
+    func testScreenFramesAreEncodedWithinTheByteBudget() throws {
+        // A noisy 1280x832 image: the default quality is far over a small budget.
+        let w = 1280, h = 832
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        var seed: UInt32 = 1
+        for i in stride(from: 0, to: px.count, by: 4) {
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            px[i] = UInt8(truncatingIfNeeded: seed >> 24); px[i + 1] = UInt8(truncatingIfNeeded: seed >> 16)
+            px[i + 2] = UInt8(truncatingIfNeeded: seed >> 8); px[i + 3] = 255
+        }
+        let ctx = try XCTUnwrap(CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try XCTUnwrap(ctx.makeImage())
+        let full = try XCTUnwrap(NativeScreenShareSession.encodeJPEG(image, quality: 0.65))
+        let budget = full.count * 6 / 10
+        let fit = NativeScreenShareSession.encodeWithinBudget(image, budget: budget)
+        XCTAssertTrue(fit.fits)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(fit.data).count, budget)
+        XCTAssertFalse(NativeScreenShareSession.encodeWithinBudget(image, budget: 1024).fits)
+    }
+
     func testOperatorAuthorizationBindsOwnerRoomDeviceGrantAndTime() throws {
         let owner = CollarIdentity.generate()
         let subject = CollarIdentity.generate().pubKey
@@ -307,6 +380,51 @@ final class LeashTests: XCTestCase {
     }
 
     /// Runs against a real relay when COLLAR_TEST_RELAY is set (for example http://127.0.0.1:8799).
+    func testRelayAcceptsLeashLiveKeysAndBinaryFrames() async throws {
+        guard let relay = ProcessInfo.processInfo.environment["COLLAR_TEST_RELAY"] else {
+            throw XCTSkip("Set COLLAR_TEST_RELAY to run against a local Collar relay")
+        }
+        func post(_ path: String, _ body: Any) async throws -> (Int, [String: Any]) {
+            var req = URLRequest(url: URL(string: relay + path)!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try (body as? Data) ?? JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            return ((resp as! HTTPURLResponse).statusCode, (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:])
+        }
+        let owner = try CollarIdentity.generateV2()
+        let (created, room) = try await post("/api/rooms", ["ownerPubKey": owner.pubKey, "ownerPqPub": try XCTUnwrap(owner.pqPub), "accessMode": "invite"])
+        XCTAssertEqual(created, 201)
+        let roomId = room["id"] as! String
+        let secret = CollarCrypto.randomBase64URL(byteCount: 32)
+
+        // The relay verifies Leash's hybrid-signed live-key statement.
+        let key = LiveKey()
+        let (registered, _) = try await post("/api/rooms/\(roomId)/live-keys", try key.registrationBody(roomId: roomId, identity: owner))
+        XCTAssertEqual(registered, 201)
+
+        // A bin1 term_out signed by the live key alone is accepted (nobody watches yet).
+        let frame = try CollarCrypto.encryptAndSign(roomId: roomId, roomSecret: secret, identity: owner,
+            payload: ["kind": "term_out", "sessionId": "t", "ts": Int64(Date().timeIntervalSince1970 * 1000)],
+            type: "term", binary: Data("hello".utf8), liveKey: key, bulk: true)
+        let (sent, reply) = try await post("/api/rooms/\(roomId)/messages", try JSONEncoder().encode(frame))
+        XCTAssertEqual(sent, 201)
+        XCTAssertEqual(reply["viewers"] as? Int, 0)
+
+        // The same signature relabelled as chat, or a key the relay never saw, is refused.
+        var asChat = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(frame)) as! [String: Any]
+        asChat["type"] = "msg"
+        asChat["id"] = CollarCrypto.randomBase64URL(byteCount: 12)
+        let (chat, _) = try await post("/api/rooms/\(roomId)/messages", asChat)
+        XCTAssertEqual(chat, 403)
+        let rogue = try CollarCrypto.encryptAndSign(roomId: roomId, roomSecret: secret, identity: owner,
+            payload: ["kind": "term_out", "sessionId": "t", "ts": Int64(Date().timeIntervalSince1970 * 1000)],
+            type: "term", binary: Data("x".utf8), liveKey: LiveKey(), bulk: true)
+        let (unknown, err) = try await post("/api/rooms/\(roomId)/messages", try JSONEncoder().encode(rogue))
+        XCTAssertEqual(unknown, 403)
+        XCTAssertEqual(err["error"] as? String, "Unknown live key")
+    }
+
     @MainActor
     func testJoinsInviteOnlyRoomWithSingleUseInvite() async throws {
         guard let relay = ProcessInfo.processInfo.environment["COLLAR_TEST_RELAY"] else {
