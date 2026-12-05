@@ -1,49 +1,261 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Leash — Native macOS Companion for Collar</title>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Leash - Native macOS Companion for Collar</title>
+    <meta name="description" content="Join one or more end-to-end encrypted Collar rooms from your Mac to expose Remote Terminal and Remote Screen Share / Control on demand.">
+    <link rel="icon" type="image/png" href="icon.png">
     <style>
-      :root { color-scheme: dark; }
-      body {
-        margin: 0;
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-        background: #0b1120;
-        color: #e2e8f0;
-        display: grid;
-        place-items: center;
-        min-height: 100vh;
-        padding: 32px;
-      }
-      main {
-        max-width: 560px;
-        text-align: center;
-      }
-      h1 { font-size: 2rem; margin: 0 0 12px; }
-      p { color: #94a3b8; line-height: 1.6; }
-      a.btn {
-        display: inline-block;
-        margin: 16px 8px 0;
-        padding: 10px 18px;
-        border-radius: 10px;
-        text-decoration: none;
-        font-weight: 600;
-        background: #0ea5e9;
-        color: #082f49;
-      }
-      a.btn.secondary {
-        background: #1e293b;
-        color: #e2e8f0;
-      }
+        :root {
+            --bg: #ffffff;
+            --fg: #1d1d1f;
+            --secondary: #86868b;
+            --accent: #2B7A9B;
+            --card-bg: #f5f5f7;
+            --border: #d2d2d7;
+            --radius: 16px;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #000000;
+                --fg: #f5f5f7;
+                --secondary: #86868b;
+                --accent: #3A96BC;
+                --card-bg: #1c1c1e;
+                --border: #38383a;
+            }
+        }
+
+        body {
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: var(--bg);
+            color: var(--fg);
+            line-height: 1.5;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        .container {
+            max-width: 980px;
+            margin: 0 auto;
+            padding: 0 20px;
+        }
+
+        nav {
+            padding: 24px 0;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .logo {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            text-decoration: none;
+            color: inherit;
+            font-weight: 700;
+            font-size: 1.3rem;
+        }
+
+        .logo img {
+            width: 44px;
+            height: 44px;
+            border-radius: 10px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+        }
+
+        header {
+            text-align: center;
+            padding: 80px 0 60px;
+        }
+
+        .app-icon {
+            width: 120px;
+            height: 120px;
+            margin: 0 auto 30px;
+            display: block;
+            border-radius: 26px;
+            box-shadow: 0 12px 30px rgba(0,0,0,0.2);
+        }
+
+        h1 {
+            font-size: 3.5rem;
+            font-weight: 700;
+            margin: 0 0 16px;
+            letter-spacing: -0.015em;
+        }
+
+        .subtitle {
+            font-size: 1.4rem;
+            color: var(--secondary);
+            max-width: 640px;
+            margin: 0 auto 36px;
+        }
+
+        .cta {
+            display: inline-block;
+            background-color: var(--accent);
+            color: #fff;
+            padding: 14px 28px;
+            border-radius: 30px;
+            font-weight: 600;
+            font-size: 1.1rem;
+            text-decoration: none;
+            transition: transform 0.2s, opacity 0.2s, box-shadow 0.2s;
+            box-shadow: 0 4px 14px rgba(43, 122, 155, 0.4);
+        }
+
+        .cta:hover {
+            opacity: 0.9;
+            transform: translateY(-1px);
+            box-shadow: 0 6px 20px rgba(43, 122, 155, 0.5);
+        }
+
+        .features {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 24px;
+            margin: 60px 0;
+        }
+
+        .feature-card {
+            background-color: var(--card-bg);
+            padding: 30px;
+            border-radius: var(--radius);
+            border: 1px solid var(--border);
+        }
+
+        .feature-card h3 {
+            font-size: 1.3rem;
+            margin: 0 0 12px;
+        }
+
+        .feature-card p {
+            color: var(--secondary);
+            margin: 0;
+        }
+
+        .specs {
+            background-color: var(--card-bg);
+            border-radius: var(--radius);
+            padding: 30px;
+            margin: 40px 0;
+            border: 1px solid var(--border);
+        }
+
+        .specs h2 {
+            margin-top: 0;
+        }
+
+        .specs-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+        }
+
+        .spec-item label {
+            display: block;
+            font-size: 0.85rem;
+            color: var(--secondary);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            margin-bottom: 4px;
+        }
+
+        .spec-item span {
+            font-weight: 600;
+        }
+
+        footer {
+            text-align: center;
+            padding: 40px 0;
+            color: var(--secondary);
+            font-size: 0.9rem;
+            border-top: 1px solid var(--border);
+            margin-top: 60px;
+        }
+
+        footer p {
+            margin: 6px 0;
+        }
+
+        footer a {
+            color: var(--accent);
+            text-decoration: none;
+        }
+
+        footer a:hover {
+            text-decoration: underline;
+        }
     </style>
-  </head>
-  <body>
-    <main>
-      <h1>Leash</h1>
-      <p>Native macOS companion app for Collar. Join one or more end-to-end encrypted Collar rooms to expose Remote Terminal and Remote Screen Share / Control on demand.</p>
-      <a class="btn" href="https://github.com/binoio/leash/releases/latest">Download Latest Release</a>
-      <a class="btn secondary" href="https://github.com/binoio/leash">View on GitHub</a>
-    </main>
-  </body>
+</head>
+<body>
+    <div class="container">
+        <nav>
+            <a href="#" class="logo">
+                <img src="icon.png" alt="Leash Icon">
+                Leash
+            </a>
+            <a href="https://bino.io" style="color: var(--secondary); text-decoration: none; font-weight: 500;">Bino.io Apps</a>
+        </nav>
+
+        <header>
+            <img src="icon.png" alt="Leash App Icon" class="app-icon">
+            <h1>Leash</h1>
+            <p class="subtitle">Native macOS companion for Collar. Join end-to-end encrypted rooms to expose Remote Terminal and Screen Sharing on demand.</p>
+            <a href="https://github.com/binoio/leash/releases/latest" class="cta">Download for macOS</a>
+        </header>
+
+        <section class="features">
+            <div class="feature-card">
+                <h3>100% Native Swift</h3>
+                <p>Built on CryptoKit, Darwin PTYs, ScreenCaptureKit H.264 streaming, and CGEvent &mdash; no Node.js or Python required.</p>
+            </div>
+            <div class="feature-card">
+                <h3>Owner-Pinned Security</h3>
+                <p>End-to-end encrypted with AES-256-GCM and signed with Ed25519 (plus ML-DSA-65 in post-quantum rooms). Only the room owner or an approved device can start sessions or send input.</p>
+            </div>
+            <div class="feature-card">
+                <h3>Multi-Room &amp; Menu Bar</h3>
+                <p>Stay connected to multiple Collar rooms at once with per-room toggles for Terminal, Screen, Interactive Control, and local approval prompts.</p>
+            </div>
+        </section>
+
+        <section class="specs">
+            <h2>Technical Details</h2>
+            <div class="specs-grid">
+                <div class="spec-item">
+                    <label>Platform</label>
+                    <span>macOS 14.0 or later</span>
+                </div>
+                <div class="spec-item">
+                    <label>Architecture</label>
+                    <span>Native Swift</span>
+                </div>
+                <div class="spec-item">
+                    <label>Encryption</label>
+                    <span>AES-256-GCM &middot; Ed25519 / ML-DSA-65</span>
+                </div>
+                <div class="spec-item">
+                    <label>Updates</label>
+                    <span>Signed via Sparkle 2</span>
+                </div>
+            </div>
+        </section>
+
+        <footer>
+            <p>&copy; 2026 Michael Bino</p>
+            <p>Part of the Binoio Family of Apps</p>
+            <p>
+                Released under the MIT License.
+                <a href="https://github.com/binoio/leash">View on GitHub</a> &middot;
+                <a href="https://github.com/mabino/collar">Collar</a> &middot;
+                <a href="privacy/">Privacy Policy</a>
+            </p>
+        </footer>
+    </div>
+</body>
 </html>
