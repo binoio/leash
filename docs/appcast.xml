@@ -6,6 +6,30 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.4.0</title>
+            <pubDate>Sat, 05 Dec 2026 10:36:49 -0500</pubDate>
+            <sparkle:version>1.4.0</sparkle:version>
+            <sparkle:shortVersionString>1.4.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.4.0</title></head>
+  <body>
+    <h2>Leash 1.4.0</h2>
+    <ul>
+      <li><strong>Screen sharing works on detailed screens</strong>: frames are sized to fit the relay's limit (quality first, then width) and sent as raw bytes; large frames used to be dropped after uploading.</li>
+      <li><strong>Nothing is sent while nobody is watching</strong>: capture and upload pause until a viewer opens the share, then a fresh frame is sent at once.</li>
+      <li><strong>Much smaller live frames in post-quantum rooms</strong>: terminal and screen frames use a short-lived session key registered once with Leash's post-quantum identity; chat, approvals and remote input still carry both signatures.</li>
+      <li><strong>Fewer terminal updates</strong>: output is batched every 120 ms.</li>
+      <li><strong>Quieter when idle</strong>: Leash announces itself every 45 seconds instead of every 12.</li>
+    </ul>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.4.0/Leash-1.4.0.zip" length="4108656" type="application/octet-stream" sparkle:edSignature="n4P4UhHALVN1ZAcKsSW/YosID5FMpcnDRVOSCm0dtajycbODFKn37WqmgRNG0HzH5J0N0nBtYMrPpHnT9+QYAg=="/>
+        </item>
+        <item>
             <title>1.3.1</title>
             <pubDate>Fri, 04 Dec 2026 18:11:48 -0500</pubDate>
             <sparkle:version>1.3.1</sparkle:version>
@@ -47,29 +71,6 @@
 </html>
 ]]></description>
             <enclosure url="https://github.com/binoio/leash/releases/download/v1.3.0/Leash-1.3.0.zip" length="4092613" type="application/octet-stream" sparkle:edSignature="HOcVHxDJD6GUfGbuZIGdaDYevERrrEar6FmRdegSSrst2z431PxunjLPGD1fH/KbgUwpGjmyI0vIpX3bMFw6CA=="/>
-        </item>
-        <item>
-            <title>1.2.4</title>
-            <pubDate>Thu, 03 Dec 2026 22:13:21 -0500</pubDate>
-            <sparkle:version>1.2.4</sparkle:version>
-            <sparkle:shortVersionString>1.2.4</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<!doctype html>
-<html lang="en">
-  <head><meta charset="utf-8" /><title>Leash 1.2.4</title></head>
-  <body>
-    <h2>Leash 1.2.4</h2>
-    <ul>
-      <li><strong>Single-use invites</strong>: Leash joins invite-only Collar rooms. Connect Leash in Collar creates a single-use invite for the Mac, and Leash redeems it once for this Mac's key.</li>
-      <li><strong>Needs Invite</strong>: If the owner removes this Mac or expires the room's guest link, the room shows Needs Invite and stops reconnecting. Open a new Connect Leash link to rejoin with the same settings.</li>
-      <li><strong>Leaving gives up access</strong>: Leave now also gives up this Mac's membership and any control grant on the relay.</li>
-      <li>Leash signs its requests to the relay with the Mac's room key, which invite-only rooms require. Open rooms work as before.</li>
-    </ul>
-  </body>
-</html>
-]]></description>
-            <enclosure url="https://github.com/binoio/leash/releases/download/v1.2.4/Leash-1.2.4.zip" length="4069421" type="application/octet-stream" sparkle:edSignature="jzOlYVWcbruif8TPFpPspJm0oglYE4BbF3swyRIXPEiNQcivKs6HZpfjvyC2PZMDgQByeXJ18FEUQvQ96SNmDA=="/>
         </item>
     </channel>
 </rss>
