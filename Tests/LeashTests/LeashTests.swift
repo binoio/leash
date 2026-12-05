@@ -102,6 +102,64 @@ final class LeashTests: XCTestCase {
         XCTAssertTrue(key.isFresh(at: Date(timeIntervalSince1970: 1_800_000_000 + 3600)))
     }
 
+    func testH264EncoderEmitsKeyframeThenSmallDeltasAndHonoursKeyframeRequests() throws {
+        let w = 1280, h = 832
+        var chunks: [H264Chunk] = []
+        let lock = NSLock()
+        let enc = try H264Encoder(width: w, height: h, fps: 10) { c in lock.withLock { chunks.append(c) } }
+        defer { enc.invalidate() }
+
+        // A "desktop": static background with a block that moves a little each frame.
+        func frame(_ i: Int) throws -> CVPixelBuffer {
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb)
+            let buf = try XCTUnwrap(pb)
+            CVPixelBufferLockBaseAddress(buf, [])
+            let base = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: UInt8.self)
+            let stride = CVPixelBufferGetBytesPerRow(buf)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let o = y * stride + x * 4
+                    let inBlock = (200 + i * 8..<360 + i * 8).contains(x) && (200..<320).contains(y)
+                    base[o] = inBlock ? 30 : UInt8((x / 40 + y / 40) % 2 == 0 ? 235 : 210)
+                    base[o + 1] = inBlock ? 120 : base[o]
+                    base[o + 2] = inBlock ? 220 : base[o]
+                    base[o + 3] = 255
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buf, [])
+            return buf
+        }
+        for i in 0..<10 { enc.encode(try frame(i), presentationTimeMs: Int64(i * 100)) }
+        enc.requestKeyframe()
+        enc.encode(try frame(10), presentationTimeMs: 1000)
+        enc.flush()
+
+        let got = lock.withLock { chunks }
+        XCTAssertEqual(got.count, 11)
+        XCTAssertTrue(got[0].isKeyframe, "first frame is a keyframe")
+        XCTAssertNotNil(got[0].avcC, "keyframes carry the decoder configuration")
+        XCTAssertNotNil(got[0].codec.range(of: #"^avc1\.[0-9A-F]{6}$"#, options: .regularExpression), got[0].codec)
+        XCTAssertTrue(got[1..<10].allSatisfy { !$0.isKeyframe && $0.avcC == nil }, "then deltas")
+        XCTAssertTrue(got[10].isKeyframe, "requestKeyframe forces one")
+        // Low-latency rate control refines quality right after a keyframe, so judge the typical delta.
+        let deltaMedian = got[1..<10].map(\.data.count).sorted()[4]
+        XCTAssertLessThan(deltaMedian * 4, got[0].data.count, "steady-state deltas are a fraction of a keyframe")
+        XCTAssertLessThan(got[0].data.count, 150 * 1024, "keyframe fits the relay's live-frame limit")
+
+        // Optional: write the stream out for the browser decode test (collar e2e).
+        if let dir = ProcessInfo.processInfo.environment["LEASH_DUMP_H264"] {
+            let manifest = got.enumerated().map { i, c -> [String: Any] in
+                let name = "chunk-\(i).h264"
+                try? c.data.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
+                var m: [String: Any] = ["file": name, "key": c.isKeyframe, "codec": c.codec, "seq": i + 1, "pts": c.presentationTimeMs]
+                if let a = c.avcC { m["desc"] = Base64URL.encode(a) }
+                return m
+            }
+            try JSONSerialization.data(withJSONObject: manifest).write(to: URL(fileURLWithPath: dir).appendingPathComponent("manifest.json"))
+        }
+    }
+
     func testScreenFramesAreEncodedWithinTheByteBudget() throws {
         // A noisy 1280x832 image: the default quality is far over a small budget.
         let w = 1280, h = 832

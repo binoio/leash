@@ -1,4 +1,6 @@
 import AppKit
+import CoreImage
+import CoreMedia
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -6,7 +8,14 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
-public final class NativeScreenShareSession {
+/// Live screen capture for a share: one ScreenCaptureKit stream, encoded as H.264 (when every
+/// viewer can decode it) or as JPEG frames sized to the relay's limit.
+///
+/// `SCStream` only delivers a `.complete` frame when the screen changed, so a still screen costs
+/// nothing; the stream is stopped outright while nobody watches (`setActive(false)`).
+public final class NativeScreenShareSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    public enum Format: Sendable { case jpeg, h264 }
+
     public let sessionId: String
     public let mode: String
     public let title: String
@@ -19,16 +28,25 @@ public final class NativeScreenShareSession {
     static let qualities: [CGFloat] = [0.65, 0.55, 0.45, 0.35, 0.25]
     static let minWidth = 640
 
-    private var task: Task<Void, Never>?
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "leash.screen.capture", qos: .userInitiated)
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private var stream: SCStream?
+    private var wantActive = true
+    private var started = false
+    private var ended = false
+    private var format: Format = .jpeg
+    private var encoder: H264Encoder?
+    private var videoSeq = 0
+    private var lastPixelBuffer: CVPixelBuffer?
     private var lastFrame = Data()
     private var lastHash = Data()
     private var frameBudget = NativeScreenShareSession.defaultFrameBudget
-    /// Width actually captured; shrinks when even the lowest quality is over budget.
     private var captureWidth: Int
-    private let lock = NSLock()
+    private var bitrate = 1_000_000
 
-    private let shouldCapture: () -> Bool
     private let onFrame: (Data) -> Void
+    private let onVideo: (H264Chunk, Int) -> Void
     private let onError: (String) -> Void
     private let onEnd: () -> Void
 
@@ -38,8 +56,8 @@ public final class NativeScreenShareSession {
         title: String,
         fps: Int = 5,
         maxWidth: Int = 1280,
-        shouldCapture: @escaping () -> Bool = { true },
         onFrame: @escaping (Data) -> Void,
+        onVideo: @escaping (H264Chunk, Int) -> Void = { _, _ in },
         onError: @escaping (String) -> Void,
         onEnd: @escaping () -> Void
     ) {
@@ -49,106 +67,197 @@ public final class NativeScreenShareSession {
         self.fps = max(1, min(15, fps))
         self.maxWidth = max(480, min(2560, maxWidth))
         self.captureWidth = self.maxWidth
-        self.shouldCapture = shouldCapture
         self.onFrame = onFrame
+        self.onVideo = onVideo
         self.onError = onError
         self.onEnd = onEnd
+        super.init()
     }
 
-    /// The last JPEG sent (for screen_sync replies).
+    // MARK: Control
+
+    public func start() {
+        lock.withLock { started = true }
+        Task { await self.applyActive() }
+    }
+
+    public func stop() {
+        let alreadyEnded: Bool = lock.withLock {
+            defer { ended = true; started = false }
+            return ended
+        }
+        Task { await self.stopStream() }
+        lock.withLock { encoder?.invalidate(); encoder = nil }
+        if !alreadyEnded { onEnd() }
+    }
+
+    /// Capture only while someone watches.
+    public func setActive(_ active: Bool) {
+        let changed: Bool = lock.withLock {
+            defer { wantActive = active }
+            return wantActive != active
+        }
+        guard changed else { return }
+        if active { requestKeyframe() }
+        Task { await self.applyActive() }
+    }
+
+    /// H.264 when every viewer can decode it, JPEG otherwise.
+    public func setFormat(_ next: Format) {
+        let changed: Bool = lock.withLock {
+            defer { format = next }
+            return format != next
+        }
+        if changed { requestKeyframe() }
+    }
+
+    public var currentFormat: Format { lock.withLock { format } }
+
+    /// The last JPEG sent (for screen_sync replies in JPEG mode).
     public func currentFrame() -> Data {
         lock.withLock { lastFrame }
     }
 
-    /// Forget the last frame so the next capture is sent even if the screen has not changed
-    /// (a viewer just arrived after capture was paused).
-    public func resetDedup() {
-        lock.withLock { lastHash = Data() }
+    /// Send a full picture now: an H.264 keyframe, or the current JPEG even if unchanged.
+    /// Re-encodes the last captured frame, so it works while the screen is still.
+    public func requestKeyframe() {
+        let (pb, fmt): (CVPixelBuffer?, Format) = lock.withLock {
+            encoder?.requestKeyframe()
+            lastHash = Data()
+            return (lastPixelBuffer, format)
+        }
+        if let pb { queue.async { self.process(pb, format: fmt) } }
     }
 
-    /// The relay refused a frame as too large: keep JPEGs under its limit from now on.
+    /// Kept for callers that reset dedup when a viewer returns.
+    public func resetDedup() { requestKeyframe() }
+
+    /// The relay refused a frame as too large: keep frames under its limit from now on.
     public func limitFrameBytes(relayMaxCiphertext: Int) {
-        // base64url (4/3) of AES-GCM(bin1 header + JPEG + 16-byte tag), with room for the header.
-        let jpegMax = relayMaxCiphertext * 3 / 4 - 1024
-        lock.withLock { frameBudget = max(16 * 1024, min(frameBudget, jpegMax)) }
+        // base64url (4/3) of AES-GCM(bin1 header + payload + 16-byte tag), with room for the header.
+        let maxPayload = relayMaxCiphertext * 3 / 4 - 1024
+        lock.withLock {
+            frameBudget = max(16 * 1024, min(frameBudget, maxPayload))
+            bitrate = max(200_000, bitrate / 2)
+            encoder?.setBitrate(bitrate)
+            encoder?.requestKeyframe()
+        }
     }
 
-    public func start() {
-        guard task == nil else { return }
-        let intervalNs = UInt64(1_000_000_000 / max(1, fps))
+    // MARK: Stream
 
-        task = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            var reportedErr = false
-            defer { self.onEnd() }
+    private func applyActive() async {
+        let (active, isStarted, isEnded) = lock.withLock { (wantActive, started, ended) }
+        if active && isStarted && !isEnded {
+            await startStream()
+        } else {
+            await stopStream()
+        }
+    }
 
-            while !Task.isCancelled {
-                // Nobody is watching: don't capture, encode or upload anything.
-                guard self.shouldCapture() else {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    continue
-                }
-                let startTime = DispatchTime.now().uptimeNanoseconds
-                do {
-                    if !CGPreflightScreenCaptureAccess() {
-                        if !reportedErr {
-                            reportedErr = true
-                            self.onError("Screen Recording permission is not granted to Leash. Open Leash → Permissions to grant Screen Recording.")
-                        }
-                    } else if let jpegData = try await self.captureDisplayJPEG() {
-                        reportedErr = false
-                        let hash = Data(SHA256.hash(data: jpegData))
-                        let changed: Bool = self.lock.withLock {
-                            if hash == self.lastHash { return false }
-                            self.lastHash = hash
-                            self.lastFrame = jpegData
-                            return true
-                        }
-                        if changed {
-                            self.onFrame(jpegData)
-                        }
-                    }
-                } catch {
-                    if !reportedErr {
-                        reportedErr = true
-                        self.onError("Screen capture error: \(error.localizedDescription)")
-                    }
-                }
-
-                let elapsed = DispatchTime.now().uptimeNanoseconds - startTime
-                let sleepNs = elapsed < intervalNs ? (intervalNs - elapsed) : 50_000_000
-                try? await Task.sleep(nanoseconds: sleepNs)
+    private func startStream() async {
+        guard lock.withLock({ stream == nil }) else { return }
+        guard CGPreflightScreenCaptureAccess() else {
+            onError("Screen Recording permission is not granted to Leash. Open Leash → Permissions to grant Screen Recording.")
+            return
+        }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first else { return }
+            let width = lock.withLock { captureWidth }
+            let scale = min(1.0, Double(width) / max(1.0, Double(display.width)))
+            let cfg = SCStreamConfiguration()
+            cfg.width = max(320, Int((Double(display.width) * scale).rounded())) & ~1
+            cfg.height = max(200, Int((Double(display.height) * scale).rounded())) & ~1
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.queueDepth = 3
+            cfg.showsCursor = true
+            cfg.scalesToFit = true
+            let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
+            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            try await s.startCapture()
+            let keep: Bool = lock.withLock {
+                guard wantActive, !ended, stream == nil else { return false }
+                stream = s
+                return true
             }
+            if !keep { try? await s.stopCapture() }
+        } catch {
+            onError("Screen capture error: \(error.localizedDescription)")
         }
     }
 
-    public func stop() {
-        task?.cancel()
-        task = nil
+    private func stopStream() async {
+        let s: SCStream? = lock.withLock {
+            defer { stream = nil }
+            return stream
+        }
+        try? await s?.stopCapture()
     }
 
-    private func captureDisplayJPEG() async throws -> Data? {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else { return nil }
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.withLock { if self.stream === stream { self.stream = nil } }
+        onError("Screen capture stopped: \(error.localizedDescription)")
+    }
 
-        let (width, budget) = lock.withLock { (captureWidth, frameBudget) }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let cfg = SCStreamConfiguration()
-        let srcW = Double(display.width)
-        let srcH = Double(display.height)
-        let scale = min(1.0, Double(width) / max(1.0, srcW))
-        cfg.width = max(320, Int((srcW * scale).rounded()))
-        cfg.height = max(200, Int((srcH * scale).rounded()))
-        cfg.showsCursor = true
-        cfg.scalesToFit = true
-
-        let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        let fit = Self.encodeWithinBudget(cgImage, budget: budget)
-        if !fit.fits {
-            // Even the lowest quality is too big at this width: capture smaller from now on.
-            lock.withLock { captureWidth = max(Self.minWidth, Int(Double(captureWidth) * 0.8)) }
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let raw = attachments.first?[.status] as? Int,
+              SCFrameStatus(rawValue: raw) == .complete,
+              let pb = sampleBuffer.imageBuffer else { return }
+        let fmt: Format = lock.withLock {
+            lastPixelBuffer = pb
+            return format
         }
-        return fit.fits ? fit.data : nil
+        process(pb, format: fmt)
+    }
+
+    // MARK: Encoding
+
+    private func process(_ pb: CVPixelBuffer, format fmt: Format) {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        switch fmt {
+        case .h264:
+            let enc: H264Encoder? = lock.withLock {
+                let w = CVPixelBufferGetWidth(pb) & ~1, h = CVPixelBufferGetHeight(pb) & ~1
+                if let e = encoder, e.width == w, e.height == h { return e }
+                encoder?.invalidate()
+                encoder = try? H264Encoder(width: w, height: h, fps: fps, bitrate: bitrate) { [weak self] chunk in
+                    guard let self else { return }
+                    let seq: Int = self.lock.withLock {
+                        self.videoSeq += 1
+                        return self.videoSeq
+                    }
+                    self.onVideo(chunk, seq)
+                }
+                return encoder
+            }
+            enc?.encode(pb, presentationTimeMs: now)
+        case .jpeg:
+            guard let image = ciContext.createCGImage(CIImage(cvPixelBuffer: pb), from: CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))) else { return }
+            let budget = lock.withLock { frameBudget }
+            let fit = Self.encodeWithinBudget(image, budget: budget)
+            guard fit.fits, let jpeg = fit.data else {
+                // Even the lowest quality is too big at this width: capture smaller from now on.
+                let shrink: Bool = lock.withLock {
+                    let next = max(Self.minWidth, Int(Double(captureWidth) * 0.8))
+                    defer { captureWidth = next }
+                    return next != captureWidth
+                }
+                if shrink { Task { await self.stopStream(); await self.applyActive() } }
+                return
+            }
+            let hash = Data(SHA256.hash(data: jpeg))
+            let changed: Bool = lock.withLock {
+                if hash == lastHash { return false }
+                lastHash = hash
+                lastFrame = jpeg
+                return true
+            }
+            if changed { onFrame(jpeg) }
+        }
     }
 
     /// Highest listed JPEG quality whose output fits `budget` bytes.

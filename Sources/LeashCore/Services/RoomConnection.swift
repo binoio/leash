@@ -48,8 +48,9 @@ public final class RoomConnection: ObservableObject {
     /// Other connections watching each live type, as last reported by the relay
     /// (`live_viewers`); nil until it says, so frames flow as before on an older relay.
     private var liveViewers: [String: Int] = [:]
-    /// Read off the main actor by the screen capture loop.
-    private let screenWatched = WatchFlag()
+    /// Screen format negotiation for the current share: H.264 only while every viewer's
+    /// screen_sync lists it; one viewer without it pins the share to JPEG.
+    private var screenJpegOnly = false
     /// This Mac's live (session) key for term/screen frames in v2 rooms; nil = not registered.
     private var liveKey: LiveKey?
     private var liveKeyUnsupported = false
@@ -405,19 +406,34 @@ public final class RoomConnection: ObservableObject {
         await sendLiveFrame(payload, type: "term", binary: binary)
     }
 
-    private func sendScreenFrame(_ payload: [String: Any], binary: Data? = nil) async {
+    @discardableResult
+    private func sendScreenFrame(_ payload: [String: Any], binary: Data? = nil) async -> Bool {
         await sendLiveFrame(payload, type: "screen", binary: binary)
+    }
+
+    /// An H.264 chunk from the capture session. A frame that is not sent breaks every frame after
+    /// it for the viewers, so ask for a keyframe to resume with.
+    private func sendScreenVideo(_ chunk: H264Chunk, seq: Int) async {
+        guard let s = screenSession else { return }
+        var header: [String: Any] = [
+            "kind": "screen_frame", "sessionId": s.sessionId, "mime": "video/h264",
+            "codec": chunk.codec, "key": chunk.isKeyframe, "seq": seq, "pts": chunk.presentationTimeMs,
+        ]
+        if let avcC = chunk.avcC { header["desc"] = Base64URL.encode(avcC) }
+        if !(await sendScreenFrame(header, binary: chunk.data)) { s.requestKeyframe() }
     }
 
     /// Live frames: bulk output (term_out / screen_frame) goes as raw bytes (bin1), only while
     /// someone watches; this host's own frames are signed with its live key when it has one.
-    private func sendLiveFrame(_ payload: [String: Any], type: String, binary: Data?) async {
-        guard liveBackoff.allows() else { return }
+    @discardableResult
+    private func sendLiveFrame(_ payload: [String: Any], type: String, binary: Data?) async -> Bool {
+        guard liveBackoff.allows() else { return false }
         let kind = payload["kind"] as? String ?? ""
         let bulk = kind == "term_out" || kind == "screen_frame"
-        if bulk && liveViewers[type] == 0 { return }
+        if bulk && liveViewers[type] == 0 { return false }
         let key = CollarCrypto.liveHostKinds.contains(kind) ? await ensureLiveKey() : nil
         await sendEnvelope(payload, type: type, notify: false, binary: bulk ? binary : nil, liveKey: key, bulk: bulk)
+        return true
     }
 
     /// Registers (or renews) this Mac's live key; nil when the room or relay doesn't support one.
@@ -446,9 +462,9 @@ public final class RoomConnection: ObservableObject {
         let wasScreen = liveViewers["screen"]
         for (k, v) in counts { liveViewers[k] = v }
         let screen = liveViewers["screen"] ?? 1
-        screenWatched.set(screen > 0)
+        screenSession?.setActive(screen > 0)
         // A viewer arrived after capture was paused: send the next frame even if unchanged.
-        if wasScreen == 0 && screen > 0 { screenSession?.resetDedup() }
+        if wasScreen == 0 && screen > 0 { screenSession?.requestKeyframe() }
     }
 
     private func sendHostState() async {
@@ -569,9 +585,19 @@ public final class RoomConnection: ObservableObject {
                     "title": s.title,
                     "fps": s.fps
                 ])
-                let frame = s.currentFrame()
-                if !frame.isEmpty {
-                    await sendScreenFrame(["kind": "screen_frame", "sessionId": s.sessionId, "mime": "image/jpeg"], binary: frame)
+                // Format negotiation: newer viewers list what they decode; older ones list nothing.
+                let formats = dec.payload["formats"] as? [String] ?? []
+                if !formats.contains("h264") { screenJpegOnly = true }
+                s.setFormat(screenJpegOnly ? .jpeg : .h264)
+                if s.currentFormat == .h264 {
+                    s.requestKeyframe()
+                } else {
+                    let frame = s.currentFrame()
+                    if !frame.isEmpty {
+                        await sendScreenFrame(["kind": "screen_frame", "sessionId": s.sessionId, "mime": "image/jpeg"], binary: frame)
+                    } else {
+                        s.requestKeyframe()
+                    }
                 }
             }
             return
@@ -783,11 +809,15 @@ public final class RoomConnection: ObservableObject {
             title: title,
             fps: config.screenFPS,
             maxWidth: config.screenMaxWidth,
-            shouldCapture: { [screenWatched] in screenWatched.get() },
             onFrame: { [weak self] jpeg in
                 Task { @MainActor in
                     guard let self, let sid = self.screenSession?.sessionId else { return }
                     await self.sendScreenFrame(["kind": "screen_frame", "sessionId": sid, "mime": "image/jpeg"], binary: jpeg)
+                }
+            },
+            onVideo: { [weak self] chunk, seq in
+                Task { @MainActor in
+                    await self?.sendScreenVideo(chunk, seq: seq)
                 }
             },
             onError: { [weak self] msg in
@@ -818,6 +848,7 @@ public final class RoomConnection: ObservableObject {
         )
 
         screenSession = session
+        screenJpegOnly = false
         screenApprovals = SessionApprovals()
         screenApprovals.record(dec.senderId, approved: true)
         screenActive = true
@@ -831,6 +862,8 @@ public final class RoomConnection: ObservableObject {
             "fps": config.screenFPS
         ])
         await sendHostState()
+        // Start in JPEG until a viewer's screen_sync says it can decode H.264; capture only while watched.
+        session.setActive(liveViewers["screen"] != 0)
         session.start()
     }
 
@@ -844,10 +877,3 @@ public final class RoomConnection: ObservableObject {
 }
 
 
-/// A Bool shared with background capture loops.
-final class WatchFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = true
-    func get() -> Bool { lock.withLock { value } }
-    func set(_ v: Bool) { lock.withLock { value = v } }
-}

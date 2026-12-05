@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.5.0</title></head>
+  <body>
+    <h2>Leash 1.5.0</h2>
+    <ul>
+      <li><strong>Screen sharing is now video</strong>: a continuous ScreenCaptureKit stream encoded with the Mac's hardware H.264 encoder; updates carry only what changed, so sharing is smoother and uses far less bandwidth.</li>
+      <li><strong>Nothing is captured while the screen is still or unwatched</strong>: frames are produced only when the screen changes, and capture stops while no viewer is watching.</li>
+      <li><strong>Self-healing picture</strong>: a viewer that misses a frame gets a fresh full picture on request.</li>
+      <li><strong>Works with every viewer</strong>: browsers without video decoding, and older Collar tabs, get JPEG frames as before.</li>
+    </ul>
+  </body>
+</html>
