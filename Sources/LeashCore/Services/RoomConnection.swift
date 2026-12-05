@@ -45,6 +45,14 @@ public final class RoomConnection: ObservableObject {
     private var shouldRun = false
     private var hasAnnouncedJoin = false
     private var liveBackoff = LiveFrameBackoff()
+    /// Other connections watching each live type, as last reported by the relay
+    /// (`live_viewers`); nil until it says, so frames flow as before on an older relay.
+    private var liveViewers: [String: Int] = [:]
+    /// Read off the main actor by the screen capture loop.
+    private let screenWatched = WatchFlag()
+    /// This Mac's live (session) key for term/screen frames in v2 rooms; nil = not registered.
+    private var liveKey: LiveKey?
+    private var liveKeyUnsupported = false
 
     private var terminalSession: NativeTerminalSession?
     private var screenSession: NativeScreenShareSession?
@@ -191,7 +199,9 @@ public final class RoomConnection: ObservableObject {
         heartbeatTask?.cancel()
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                // Tabs ask for host state when they connect (host_sync), so this beat only proves
+                // liveness (tabs drop a host after 150 s); each beat is several hybrid-signed envelopes.
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
                 guard let self, self.shouldRun, self.state.isOnline else { break }
                 await self.sendPresence("listening")
                 await self.sendHostState()
@@ -234,7 +244,10 @@ public final class RoomConnection: ObservableObject {
         comps.queryItems = [
             URLQueryItem(name: "room", value: config.id),
             URLQueryItem(name: "after", value: "999999999"),
-            URLQueryItem(name: "auth", value: try? config.identity.authToken(roomId: config.id))
+            URLQueryItem(name: "auth", value: try? config.identity.authToken(roomId: config.id)),
+            // Opt in to live-frame subscriptions without watching anything: Leash hosts shares,
+            // so it must not count as a viewer of other hosts' frames (it still receives input).
+            URLQueryItem(name: "livesub", value: "1")
         ]
         return comps.url
     }
@@ -339,7 +352,8 @@ public final class RoomConnection: ObservableObject {
 
     // MARK: - Outbound Envelopes
 
-    private func sendEnvelope(_ payload: [String: Any], type: String, notify: Bool) async {
+    private func sendEnvelope(_ payload: [String: Any], type: String, notify: Bool,
+                              binary: Data? = nil, liveKey: LiveKey? = nil, bulk: Bool = false) async {
         var full = payload
         full["senderName"] = config.hostName
         full["senderRole"] = "agent"
@@ -351,7 +365,10 @@ public final class RoomConnection: ObservableObject {
             identity: config.identity,
             payload: full,
             type: type,
-            notify: notify
+            notify: notify,
+            binary: binary,
+            liveKey: liveKey,
+            bulk: bulk
         ) else { return }
 
         if let ws = wsTask, state.isOnline {
@@ -384,14 +401,54 @@ public final class RoomConnection: ObservableObject {
         await sendEnvelope(["kind": "presence", "state": presenceState], type: "presence", notify: false)
     }
 
-    private func sendTermFrame(_ payload: [String: Any]) async {
-        guard liveBackoff.allows() else { return }
-        await sendEnvelope(payload, type: "term", notify: false)
+    private func sendTermFrame(_ payload: [String: Any], binary: Data? = nil) async {
+        await sendLiveFrame(payload, type: "term", binary: binary)
     }
 
-    private func sendScreenFrame(_ payload: [String: Any]) async {
+    private func sendScreenFrame(_ payload: [String: Any], binary: Data? = nil) async {
+        await sendLiveFrame(payload, type: "screen", binary: binary)
+    }
+
+    /// Live frames: bulk output (term_out / screen_frame) goes as raw bytes (bin1), only while
+    /// someone watches; this host's own frames are signed with its live key when it has one.
+    private func sendLiveFrame(_ payload: [String: Any], type: String, binary: Data?) async {
         guard liveBackoff.allows() else { return }
-        await sendEnvelope(payload, type: "screen", notify: false)
+        let kind = payload["kind"] as? String ?? ""
+        let bulk = kind == "term_out" || kind == "screen_frame"
+        if bulk && liveViewers[type] == 0 { return }
+        let key = CollarCrypto.liveHostKinds.contains(kind) ? await ensureLiveKey() : nil
+        await sendEnvelope(payload, type: type, notify: false, binary: bulk ? binary : nil, liveKey: key, bulk: bulk)
+    }
+
+    /// Registers (or renews) this Mac's live key; nil when the room or relay doesn't support one.
+    private func ensureLiveKey() async -> LiveKey? {
+        guard isV2Room, config.identity.isV2, !liveKeyUnsupported else { return nil }
+        if let liveKey, liveKey.isFresh() { return liveKey }
+        let fresh = LiveKey()
+        guard let body = try? fresh.registrationBody(roomId: config.id, identity: config.identity),
+              let url = URL(string: "\(config.origin)/api/rooms/\(config.id)/live-keys") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        authorize(&req)
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (_, resp) = try? await urlSession.data(for: req), let http = resp as? HTTPURLResponse else { return nil }
+        if http.statusCode == 201 {
+            liveKey = fresh
+            return fresh
+        }
+        // An older relay without live keys: keep signing frames with both keys.
+        if [400, 404, 405].contains(http.statusCode) { liveKeyUnsupported = true }
+        return nil
+    }
+
+    private func applyLiveViewers(_ counts: [String: Int]) {
+        let wasScreen = liveViewers["screen"]
+        for (k, v) in counts { liveViewers[k] = v }
+        let screen = liveViewers["screen"] ?? 1
+        screenWatched.set(screen > 0)
+        // A viewer arrived after capture was paused: send the next frame even if unchanged.
+        if wasScreen == 0 && screen > 0 { screenSession?.resetDedup() }
     }
 
     private func sendHostState() async {
@@ -419,6 +476,21 @@ public final class RoomConnection: ObservableObject {
 
         if event == "error", let info = raw["data"] as? [String: Any] {
             liveBackoff.note(relayError: info)
+            let status = (info["status"] as? NSNumber)?.intValue
+            if status == 413, let max = (info["maxBytes"] as? NSNumber)?.intValue {
+                screenSession?.limitFrameBytes(relayMaxCiphertext: max)
+            }
+            // The relay forgot our live key (restart or expiry): register a new one next frame.
+            if status == 403, (info["error"] as? String) == "Unknown live key" { liveKey = nil }
+            return
+        }
+
+        if event == "live_viewers", let counts = raw["data"] as? [String: Any] {
+            applyLiveViewers(counts.compactMapValues { ($0 as? NSNumber)?.intValue })
+            return
+        }
+        if event == "live_idle", let info = raw["data"] as? [String: Any], let type = info["type"] as? String {
+            applyLiveViewers([type: 0])
             return
         }
 
@@ -486,11 +558,7 @@ public final class RoomConnection: ObservableObject {
                 ])
                 let sb = t.snapshotScrollback()
                 if !sb.isEmpty {
-                    await sendTermFrame([
-                        "kind": "term_out",
-                        "sessionId": t.sessionId,
-                        "data": sb.base64EncodedString()
-                    ])
+                    await sendTermFrame(["kind": "term_out", "sessionId": t.sessionId], binary: sb)
                 }
             }
             if kind == "screen_sync", let s = screenSession {
@@ -501,14 +569,9 @@ public final class RoomConnection: ObservableObject {
                     "title": s.title,
                     "fps": s.fps
                 ])
-                let frame = s.currentFrameBase64()
+                let frame = s.currentFrame()
                 if !frame.isEmpty {
-                    await sendScreenFrame([
-                        "kind": "screen_frame",
-                        "sessionId": s.sessionId,
-                        "mime": "image/jpeg",
-                        "data": frame
-                    ])
+                    await sendScreenFrame(["kind": "screen_frame", "sessionId": s.sessionId, "mime": "image/jpeg"], binary: frame)
                 }
             }
             return
@@ -655,11 +718,7 @@ public final class RoomConnection: ObservableObject {
             onOutput: { [weak self] data in
                 Task { @MainActor in
                     guard let self, let sid = self.terminalSession?.sessionId else { return }
-                    await self.sendTermFrame([
-                        "kind": "term_out",
-                        "sessionId": sid,
-                        "data": data.base64EncodedString()
-                    ])
+                    await self.sendTermFrame(["kind": "term_out", "sessionId": sid], binary: data)
                 }
             },
             onExit: { [weak self] code in
@@ -724,15 +783,11 @@ public final class RoomConnection: ObservableObject {
             title: title,
             fps: config.screenFPS,
             maxWidth: config.screenMaxWidth,
-            onFrame: { [weak self] b64 in
+            shouldCapture: { [screenWatched] in screenWatched.get() },
+            onFrame: { [weak self] jpeg in
                 Task { @MainActor in
                     guard let self, let sid = self.screenSession?.sessionId else { return }
-                    await self.sendScreenFrame([
-                        "kind": "screen_frame",
-                        "sessionId": sid,
-                        "mime": "image/jpeg",
-                        "data": b64
-                    ])
+                    await self.sendScreenFrame(["kind": "screen_frame", "sessionId": sid, "mime": "image/jpeg"], binary: jpeg)
                 }
             },
             onError: { [weak self] msg in
@@ -786,4 +841,13 @@ public final class RoomConnection: ObservableObject {
         screenApprovals = SessionApprovals()
         screenActive = false
     }
+}
+
+
+/// A Bool shared with background capture loops.
+final class WatchFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = true
+    func get() -> Bool { lock.withLock { value } }
+    func set(_ v: Bool) { lock.withLock { value = v } }
 }

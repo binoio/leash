@@ -13,12 +13,22 @@ public final class NativeScreenShareSession {
     public let fps: Int
     public let maxWidth: Int
 
+    /// Largest JPEG a frame may be. After bin1 framing, AES-GCM and base64url this keeps the
+    /// relay envelope well under its per-viewer limit; a relay 413 (`maxBytes`) lowers it further.
+    public static let defaultFrameBudget = 150 * 1024
+    static let qualities: [CGFloat] = [0.65, 0.55, 0.45, 0.35, 0.25]
+    static let minWidth = 640
+
     private var task: Task<Void, Never>?
-    private var lastFrameB64: String = ""
-    private var lastHash: Data = Data()
+    private var lastFrame = Data()
+    private var lastHash = Data()
+    private var frameBudget = NativeScreenShareSession.defaultFrameBudget
+    /// Width actually captured; shrinks when even the lowest quality is over budget.
+    private var captureWidth: Int
     private let lock = NSLock()
 
-    private let onFrame: (String) -> Void
+    private let shouldCapture: () -> Bool
+    private let onFrame: (Data) -> Void
     private let onError: (String) -> Void
     private let onEnd: () -> Void
 
@@ -28,7 +38,8 @@ public final class NativeScreenShareSession {
         title: String,
         fps: Int = 5,
         maxWidth: Int = 1280,
-        onFrame: @escaping (String) -> Void,
+        shouldCapture: @escaping () -> Bool = { true },
+        onFrame: @escaping (Data) -> Void,
         onError: @escaping (String) -> Void,
         onEnd: @escaping () -> Void
     ) {
@@ -37,15 +48,29 @@ public final class NativeScreenShareSession {
         self.title = title
         self.fps = max(1, min(15, fps))
         self.maxWidth = max(480, min(2560, maxWidth))
+        self.captureWidth = self.maxWidth
+        self.shouldCapture = shouldCapture
         self.onFrame = onFrame
         self.onError = onError
         self.onEnd = onEnd
     }
 
-    public func currentFrameBase64() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return lastFrameB64
+    /// The last JPEG sent (for screen_sync replies).
+    public func currentFrame() -> Data {
+        lock.withLock { lastFrame }
+    }
+
+    /// Forget the last frame so the next capture is sent even if the screen has not changed
+    /// (a viewer just arrived after capture was paused).
+    public func resetDedup() {
+        lock.withLock { lastHash = Data() }
+    }
+
+    /// The relay refused a frame as too large: keep JPEGs under its limit from now on.
+    public func limitFrameBytes(relayMaxCiphertext: Int) {
+        // base64url (4/3) of AES-GCM(bin1 header + JPEG + 16-byte tag), with room for the header.
+        let jpegMax = relayMaxCiphertext * 3 / 4 - 1024
+        lock.withLock { frameBudget = max(16 * 1024, min(frameBudget, jpegMax)) }
     }
 
     public func start() {
@@ -58,6 +83,11 @@ public final class NativeScreenShareSession {
             defer { self.onEnd() }
 
             while !Task.isCancelled {
+                // Nobody is watching: don't capture, encode or upload anything.
+                guard self.shouldCapture() else {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
                 let startTime = DispatchTime.now().uptimeNanoseconds
                 do {
                     if !CGPreflightScreenCaptureAccess() {
@@ -71,11 +101,11 @@ public final class NativeScreenShareSession {
                         let changed: Bool = self.lock.withLock {
                             if hash == self.lastHash { return false }
                             self.lastHash = hash
-                            self.lastFrameB64 = jpegData.base64EncodedString()
+                            self.lastFrame = jpegData
                             return true
                         }
                         if changed {
-                            self.onFrame(self.currentFrameBase64())
+                            self.onFrame(jpegData)
                         }
                     }
                 } catch {
@@ -101,21 +131,38 @@ public final class NativeScreenShareSession {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else { return nil }
 
+        let (width, budget) = lock.withLock { (captureWidth, frameBudget) }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let cfg = SCStreamConfiguration()
         let srcW = Double(display.width)
         let srcH = Double(display.height)
-        let scale = min(1.0, Double(maxWidth) / max(1.0, srcW))
+        let scale = min(1.0, Double(width) / max(1.0, srcW))
         cfg.width = max(320, Int((srcW * scale).rounded()))
         cfg.height = max(200, Int((srcH * scale).rounded()))
         cfg.showsCursor = true
         cfg.scalesToFit = true
 
         let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        return Self.encodeJPEG(cgImage, quality: 0.65)
+        let fit = Self.encodeWithinBudget(cgImage, budget: budget)
+        if !fit.fits {
+            // Even the lowest quality is too big at this width: capture smaller from now on.
+            lock.withLock { captureWidth = max(Self.minWidth, Int(Double(captureWidth) * 0.8)) }
+        }
+        return fit.fits ? fit.data : nil
     }
 
-    private static func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
+    /// Highest listed JPEG quality whose output fits `budget` bytes.
+    static func encodeWithinBudget(_ image: CGImage, budget: Int) -> (data: Data?, fits: Bool) {
+        var last: Data?
+        for q in qualities {
+            guard let data = encodeJPEG(image, quality: q) else { return (nil, false) }
+            if data.count <= budget { return (data, true) }
+            last = data
+        }
+        return (last, false)
+    }
+
+    static func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
             return nil

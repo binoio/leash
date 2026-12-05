@@ -129,11 +129,13 @@ public final class NativeTerminalSession {
                     scrollback = scrollback.suffix(maxScrollback)
                 }
                 pendingOut.append(chunk)
-                if pendingOut.count >= 8192 {
+                // Batch output into ~8 frames/s at most: each frame costs an envelope, and a
+                // full-screen redraw (top, vim) arrives as many small writes.
+                if pendingOut.count >= 32 * 1024 {
                     flushPending()
                 } else if flushTimer == nil {
                     let t = DispatchSource.makeTimerSource(queue: queue)
-                    t.schedule(deadline: .now() + .milliseconds(35))
+                    t.schedule(deadline: .now() + .milliseconds(120))
                     t.setEventHandler { [weak self] in self?.flushPending() }
                     t.resume()
                     flushTimer = t

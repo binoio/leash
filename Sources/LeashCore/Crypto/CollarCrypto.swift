@@ -206,6 +206,8 @@ public struct CollarEnvelope: Codable, Sendable {
     /// Version-2 rooms: the sender's kid and the ML-DSA-65 half of the hybrid signature.
     public var senderKid: String? = nil
     public var pqSignature: String? = nil
+    /// Bulk live frame (term_out / screen_frame): the relay delivers it only to viewers watching.
+    public var bulk: Bool? = nil
     public let notify: Bool
     public let createdAt: Int64?
 
@@ -294,22 +296,51 @@ public enum CollarCrypto {
         Data(SHA256.hash(data: Data("\(roomId)\n\(iv)\n\(ciphertext)".utf8)))
     }
 
+    /// Host-originated live kinds a live key may sign (mirrors Collar's LIVE_HOST_KINDS).
+    public static let liveHostKinds: Set<String> = [
+        "term_start", "term_state", "term_out", "term_end",
+        "screen_start", "screen_state", "screen_frame", "screen_error", "screen_end",
+    ]
+
+    /// Plaintext for a payload: JSON, or with `binary` the bin1 form
+    /// (0x01, UInt16 big-endian header length, header JSON, raw bytes) — no base64 inside.
+    public static func encodePayload(_ payload: [String: Any], binary: Data? = nil) throws -> Data {
+        let header = try JSONSerialization.data(withJSONObject: payload, options: [])
+        guard let binary else { return header }
+        guard header.count <= 0xFFFF else { throw CollarCryptoError.invalidKeyLength }
+        var out = Data([0x01, UInt8(header.count >> 8), UInt8(header.count & 0xFF)])
+        out.append(header)
+        out.append(binary)
+        return out
+    }
+
     public static func encryptAndSign(
         roomId: String,
         roomSecret: String,
         identity: CollarIdentity,
         payload: [String: Any],
         type: String = "msg",
-        notify: Bool = false
+        notify: Bool = false,
+        binary: Data? = nil,
+        liveKey: LiveKey? = nil,
+        bulk: Bool = false
     ) throws -> CollarEnvelope {
+        if liveKey != nil {
+            // A live key only ever signs this host's own term/screen frames in a v2 room.
+            guard identity.isV2, type == "term" || type == "screen",
+                  let kind = payload["kind"] as? String, liveHostKinds.contains(kind) else {
+                throw CollarCryptoError.invalidKeyLength
+            }
+        }
+        let signerPub = liveKey?.pubKey ?? identity.pubKey
         let key = try deriveRoomKey(roomSecret: roomSecret, roomId: roomId)
         var ivBytes = [UInt8](repeating: 0, count: 12)
         _ = SecRandomCopyBytes(kSecRandomDefault, 12, &ivBytes)
         let ivData = Data(ivBytes)
         let iv = Base64URL.encode(ivData)
 
-        let aad = Data("\(roomId):\(identity.pubKey):\(iv)".utf8)
-        let plaintext = try JSONSerialization.data(withJSONObject: payload, options: [])
+        let aad = Data("\(roomId):\(signerPub):\(iv)".utf8)
+        let plaintext = try encodePayload(payload, binary: binary)
         let nonce = try AES.GCM.Nonce(data: ivData)
         let sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad)
         var combined = Data()
@@ -318,20 +349,24 @@ public enum CollarCrypto {
         let ciphertext = Base64URL.encode(combined)
 
         let digest = envelopeDigest(roomId: roomId, iv: iv, ciphertext: ciphertext)
-        let sig = try identity.hybridSign(digest)
+        let sig: (signature: String, pqSignature: String?) = try liveKey.map {
+            (Base64URL.encode(try $0.privateKey.signature(for: digest)), nil)
+        } ?? identity.hybridSign(digest)
 
-        return CollarEnvelope(
+        var env = CollarEnvelope(
             id: randomBase64URL(byteCount: 12),
             roomId: roomId,
             type: type,
             ciphertext: ciphertext,
             iv: iv,
-            senderPubKey: identity.pubKey,
+            senderPubKey: signerPub,
             signature: sig.signature,
             senderKid: identity.isV2 ? identity.kid : nil,
             pqSignature: sig.pqSignature,
             notify: notify
         )
+        if bulk { env.bulk = true }
+        return env
     }
 
     public static func verifyAndDecrypt(
@@ -405,5 +440,45 @@ public final class ReplayGuard {
         }
         seen[signature] = now
         return true
+    }
+}
+
+
+/// A short-lived Ed25519 session key for this host's live frames in a version-2 room.
+///
+/// Registered once with the relay through a statement hybrid-signed by the host's identity
+/// (`collar-live-v1|room|kid|livePub|issued|expires`); viewers verify that binding themselves.
+/// Frames signed with it carry a 64-byte signature instead of the ~3.3 KB ML-DSA-65 one.
+public struct LiveKey: Sendable {
+    public static let ttl: TimeInterval = 12 * 60 * 60
+
+    public let privateKey: Curve25519.Signing.PrivateKey
+    public let pubKey: String
+    public let issued: Int64
+    public let expires: Int64
+
+    public init(now: Date = Date(), ttl: TimeInterval = LiveKey.ttl) {
+        privateKey = Curve25519.Signing.PrivateKey()
+        pubKey = Base64URL.encode(privateKey.publicKey.rawRepresentation)
+        issued = Int64(now.timeIntervalSince1970 * 1000)
+        expires = issued + Int64(ttl * 1000)
+    }
+
+    public static func statement(roomId: String, kid: String, livePub: String, issued: Int64, expires: Int64) -> String {
+        "collar-live-v1|\(roomId)|\(kid)|\(livePub)|\(issued)|\(expires)"
+    }
+
+    /// Body for `POST /api/rooms/:id/live-keys`.
+    public func registrationBody(roomId: String, identity: CollarIdentity) throws -> [String: Any] {
+        guard identity.isV2, let kid = identity.kid else { throw CollarCryptoError.invalidKeyLength }
+        let sig = try identity.hybridSign(Data(Self.statement(roomId: roomId, kid: kid, livePub: pubKey, issued: issued, expires: expires).utf8))
+        guard let pq = sig.pqSignature else { throw CollarCryptoError.invalidKeyLength }
+        return ["kid": kid, "livePub": pubKey, "issued": issued, "expires": expires,
+                "signature": sig.signature, "pqSignature": pq]
+    }
+
+    /// True while there is comfortably more than ten minutes left.
+    public func isFresh(at now: Date = Date()) -> Bool {
+        expires - Int64(now.timeIntervalSince1970 * 1000) > 10 * 60 * 1000
     }
 }
