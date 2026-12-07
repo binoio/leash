@@ -6,6 +6,30 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.6.0</title>
+            <pubDate>Sun, 06 Dec 2026 21:47:02 -0500</pubDate>
+            <sparkle:version>1.6.0</sparkle:version>
+            <sparkle:shortVersionString>1.6.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.6.0</title></head>
+  <body>
+    <h2>Leash 1.6.0</h2>
+    <ul>
+      <li><strong>Sequenced terminal streaming &amp; zero-viewer pause</strong>: terminal frames carry monotonic sequence numbers, pause bulk uploads when unwatched, and self-heal on dropped frames.</li>
+      <li><strong>Targeted terminal snapshots</strong>: opening a terminal drawer sends a clean UTF-8/escape-safe snapshot only to the requesting viewer without duplicating output on other open devices.</li>
+      <li><strong>Multi-viewer size leadership</strong>: tracks one active size leader across devices and delivers grid updates in-band so multiple viewers no longer thrash dimensions.</li>
+      <li><strong>Automatic query reply isolation</strong>: gates terminal probe replies to the active leader and answers stateless startup probes when headless.</li>
+      <li><strong>Passive OSC status &amp; opt-in alerts</strong>: reads OSC 7501 / 9 / 777 status to show live badges in Collar, with opt-in per-room <strong>Terminal Alerts</strong> Web Push notifications.</li>
+    </ul>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.6.0/Leash-1.6.0.zip" length="4176724" type="application/octet-stream" sparkle:edSignature="KtAvDwgxd/6Qi5wgKi7lvkJF0hn2zvv7F653fbaUhx83oeVgHIKERPUDCZWztkWe0npeq8vIrbkKYOvsH/GDCA=="/>
+        </item>
+        <item>
             <title>1.5.0</title>
             <pubDate>Sat, 05 Dec 2026 11:38:23 -0500</pubDate>
             <sparkle:version>1.5.0</sparkle:version>
@@ -51,27 +75,6 @@
 </html>
 ]]></description>
             <enclosure url="https://github.com/binoio/leash/releases/download/v1.4.0/Leash-1.4.0.zip" length="4108656" type="application/octet-stream" sparkle:edSignature="n4P4UhHALVN1ZAcKsSW/YosID5FMpcnDRVOSCm0dtajycbODFKn37WqmgRNG0HzH5J0N0nBtYMrPpHnT9+QYAg=="/>
-        </item>
-        <item>
-            <title>1.3.1</title>
-            <pubDate>Fri, 04 Dec 2026 18:11:48 -0500</pubDate>
-            <sparkle:version>1.3.1</sparkle:version>
-            <sparkle:shortVersionString>1.3.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<!doctype html>
-<html lang="en">
-  <head><meta charset="utf-8" /><title>Leash 1.3.1</title></head>
-  <body>
-    <h2>Leash 1.3.1</h2>
-    <ul>
-      <li><strong>Shares respect the relay's bandwidth limit</strong>: when the Collar relay says a room is over its live-frame budget, Leash pauses screen and terminal frames until the relay says to retry, so a share left running can no longer saturate the relay's link.</li>
-      <li><strong>Slower reconnect after a bandwidth disconnect</strong>: Leash waits 30 seconds before reconnecting when the relay closes the connection for exceeding the budget.</li>
-    </ul>
-  </body>
-</html>
-]]></description>
-            <enclosure url="https://github.com/binoio/leash/releases/download/v1.3.1/Leash-1.3.1.zip" length="4096703" type="application/octet-stream" sparkle:edSignature="lgtcB/ZVxF6wMYVZylDwc1QnGy97IAgrEI0ay0SSUEORKFtrMrClNhydmFMJrcLDI32fn9fHqrJqK5xSBmaCCg=="/>
         </item>
     </channel>
 </rss>
