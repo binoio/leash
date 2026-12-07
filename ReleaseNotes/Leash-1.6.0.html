@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.6.0</title></head>
+  <body>
+    <h2>Leash 1.6.0</h2>
+    <ul>
+      <li><strong>Sequenced terminal streaming &amp; zero-viewer pause</strong>: terminal frames carry monotonic sequence numbers, pause bulk uploads when unwatched, and self-heal on dropped frames.</li>
+      <li><strong>Targeted terminal snapshots</strong>: opening a terminal drawer sends a clean UTF-8/escape-safe snapshot only to the requesting viewer without duplicating output on other open devices.</li>
+      <li><strong>Multi-viewer size leadership</strong>: tracks one active size leader across devices and delivers grid updates in-band so multiple viewers no longer thrash dimensions.</li>
+      <li><strong>Automatic query reply isolation</strong>: gates terminal probe replies to the active leader and answers stateless startup probes when headless.</li>
+      <li><strong>Passive OSC status &amp; opt-in alerts</strong>: reads OSC 7501 / 9 / 777 status to show live badges in Collar, with opt-in per-room <strong>Terminal Alerts</strong> Web Push notifications.</li>
+    </ul>
+  </body>
+</html>

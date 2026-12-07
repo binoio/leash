@@ -56,6 +56,10 @@ public final class RoomConnection: ObservableObject {
     private var liveKeyUnsupported = false
 
     private var terminalSession: NativeTerminalSession?
+    private var terminalLeader = TerminalLeaderTracker()
+    private var terminalAlertTracker = TerminalOSCAlertTracker()
+    private var termSeq: Int = 0
+    private var lastTermSendTask: Task<Void, Never>?
     private var screenSession: NativeScreenShareSession?
     private var terminalApprovals = SessionApprovals()
     private var screenApprovals = SessionApprovals()
@@ -207,12 +211,7 @@ public final class RoomConnection: ObservableObject {
                 await self.sendPresence("listening")
                 await self.sendHostState()
                 if let t = self.terminalSession {
-                    await self.sendTermFrame([
-                        "kind": "term_state",
-                        "sessionId": t.sessionId,
-                        "mode": t.mode,
-                        "title": t.title
-                    ])
+                    await self.sendTermFrame(self.termStatePayload(for: t))
                 }
                 if let s = self.screenSession {
                     await self.sendScreenFrame([
@@ -458,9 +457,95 @@ public final class RoomConnection: ObservableObject {
         return nil
     }
 
+    private func termStatePayload(for t: NativeTerminalSession) -> [String: Any] {
+        var payload: [String: Any] = [
+            "kind": "term_state",
+            "sessionId": t.sessionId,
+            "mode": t.mode,
+            "cols": terminalLeader.cols,
+            "rows": terminalLeader.rows,
+            "title": t.title
+        ]
+        if let leader = terminalLeader.leaderId {
+            payload["leader"] = leader
+        } else {
+            payload["leader"] = NSNull()
+        }
+        if let status = terminalAlertTracker.currentStatus {
+            payload["agentStatus"] = status.asPayloadDict()
+        } else {
+            payload["agentStatus"] = NSNull()
+        }
+        return payload
+    }
+
+    private func enqueueTermSend(_ op: @escaping @MainActor () async -> Void) {
+        let prev = lastTermSendTask
+        let next = Task { @MainActor in
+            await prev?.value
+            await op()
+        }
+        lastTermSendTask = next
+    }
+
+    private func emitTerminalGridUpdate(_ update: TerminalGridUpdate, session t: NativeTerminalSession) {
+        t.setHasActiveLeader(terminalLeader.hasActiveLeader())
+        if update.changed {
+            t.flushNow()
+            t.resize(cols: update.cols, rows: update.rows)
+            let sid = t.sessionId
+            let cols = update.cols
+            let rows = update.rows
+            let leader: Any = update.leader ?? NSNull()
+            enqueueTermSend { [weak self] in
+                guard let self, let cur = self.terminalSession, cur.sessionId == sid else { return }
+                await self.sendTermFrame(self.termStatePayload(for: cur))
+                guard self.liveViewers["term"] != 0 else { return }
+                self.termSeq += 1
+                await self.sendTermFrame([
+                    "kind": "term_out",
+                    "sessionId": sid,
+                    "seq": self.termSeq,
+                    "cols": cols,
+                    "rows": rows,
+                    "leader": leader
+                ], binary: Data())
+            }
+        } else if update.leaderChanged {
+            let sid = t.sessionId
+            enqueueTermSend { [weak self] in
+                guard let self, let cur = self.terminalSession, cur.sessionId == sid else { return }
+                await self.sendTermFrame(self.termStatePayload(for: cur))
+            }
+        }
+    }
+
+    private func handleTerminalOSCEvent(_ ev: TerminalOSCEvent, sessionId sid: String) {
+        guard let t = terminalSession, t.sessionId == sid else { return }
+        let res = terminalAlertTracker.apply(ev)
+        if res.statusChanged {
+            enqueueTermSend { [weak self] in
+                guard let self, let cur = self.terminalSession, cur.sessionId == sid else { return }
+                await self.sendTermFrame(self.termStatePayload(for: cur))
+            }
+        }
+        if let alertText = res.alertText, config.notifyTerminalAlerts {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.sendEnvelope(
+                    ["kind": "status", "text": "\(self.config.hostName): \(alertText)"],
+                    type: "status",
+                    notify: true
+                )
+            }
+        }
+    }
+
     private func applyLiveViewers(_ counts: [String: Int]) {
         let wasScreen = liveViewers["screen"]
         for (k, v) in counts { liveViewers[k] = v }
+        let term = liveViewers["term"] ?? 1
+        terminalSession?.setActive(term > 0)
         let screen = liveViewers["screen"] ?? 1
         screenSession?.setActive(screen > 0)
         // A viewer arrived after capture was paused: send the next frame even if unchanged.
@@ -566,15 +651,29 @@ public final class RoomConnection: ObservableObject {
         if kind == "host_sync" || kind == "term_sync" || kind == "screen_sync" {
             await sendHostState()
             if kind == "term_sync", let t = terminalSession {
-                await sendTermFrame([
-                    "kind": "term_state",
-                    "sessionId": t.sessionId,
-                    "mode": t.mode,
-                    "title": t.title
-                ])
+                let targetViewer = (dec.payload["viewerId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                // Avoid dropping a snapshot when term_sync races ahead of live_viewers: {term: 1}.
+                if liveViewers["term"] == 0 { liveViewers.removeValue(forKey: "term") }
+                t.setActive(true)
+                let sid = t.sessionId
                 let sb = t.snapshotScrollback()
-                if !sb.isEmpty {
-                    await sendTermFrame(["kind": "term_out", "sessionId": t.sessionId], binary: sb)
+                enqueueTermSend { [weak self] in
+                    guard let self, let cur = self.terminalSession, cur.sessionId == sid else { return }
+                    await self.sendTermFrame(self.termStatePayload(for: cur))
+                    if !sb.isEmpty || targetViewer != nil {
+                        self.termSeq += 1
+                        var header: [String: Any] = [
+                            "kind": "term_out",
+                            "sessionId": sid,
+                            "seq": self.termSeq,
+                            "snapshot": true,
+                            "cols": self.terminalLeader.cols,
+                            "rows": self.terminalLeader.rows,
+                            "leader": self.terminalLeader.leaderId ?? NSNull()
+                        ]
+                        if let targetViewer { header["targetViewer"] = targetViewer }
+                        await self.sendTermFrame(header, binary: sb)
+                    }
                 }
             }
             if kind == "screen_sync", let s = screenSession {
@@ -603,7 +702,7 @@ public final class RoomConnection: ObservableObject {
             return
         }
 
-        let terminalAction = ["term_in", "term_resize"].contains(kind)
+        let terminalAction = ["term_in", "term_resize", "term_focus"].contains(kind)
         let hostAction = ["host_start_term", "host_stop_term", "host_start_screen", "host_stop_screen"].contains(kind)
         guard terminalAction || hostAction || kind == "screen_input",
               (isOwner || (event == (terminalAction ? "term" : "screen") &&
@@ -635,6 +734,11 @@ public final class RoomConnection: ObservableObject {
                   let bytes = Data(base64Encoded: b64),
                   await inputApproved(.terminal, dec: dec, sessionId: t.sessionId),
                   terminalSession === t else { return }
+            let viewerId = dec.payload["viewerId"] as? String
+            let isAuto = (dec.payload["auto"] as? Bool) ?? false
+            let update = terminalLeader.onInput(viewerId: viewerId, auto: isAuto)
+            guard update.accept else { return }
+            emitTerminalGridUpdate(update, session: t)
             t.writeInput(bytes)
         case "term_resize":
             guard config.allowInteractiveControl, event == "term",
@@ -645,7 +749,21 @@ public final class RoomConnection: ObservableObject {
                   terminalSession === t else { return }
             let cols = (dec.payload["cols"] as? Int) ?? Int((dec.payload["cols"] as? Double) ?? 100)
             let rows = (dec.payload["rows"] as? Int) ?? Int((dec.payload["rows"] as? Double) ?? 30)
-            t.resize(cols: cols, rows: rows)
+            let viewerId = dec.payload["viewerId"] as? String
+            let claim = (dec.payload["claim"] as? Bool) ?? true
+            let update = terminalLeader.onResize(viewerId: viewerId, cols: cols, rows: rows, claim: claim)
+            emitTerminalGridUpdate(update, session: t)
+        case "term_focus":
+            guard config.allowInteractiveControl, event == "term",
+                  let t = terminalSession,
+                  t.mode == "rw",
+                  (dec.payload["sessionId"] as? String) == t.sessionId,
+                  await inputApproved(.terminal, dec: dec, sessionId: t.sessionId),
+                  terminalSession === t else { return }
+            let viewerId = dec.payload["viewerId"] as? String
+            let focused = (dec.payload["focused"] as? Bool) ?? false
+            let update = terminalLeader.onFocus(viewerId: viewerId, focused: focused)
+            emitTerminalGridUpdate(update, session: t)
         case "screen_input":
             guard config.allowInteractiveControl, event == "screen",
                   let s = screenSession,
@@ -738,13 +856,29 @@ public final class RoomConnection: ObservableObject {
               mode == (config.allowInteractiveControl ? "rw" : "ro") else { return }
 
         let title = "\(config.hostName) — \(URL(fileURLWithPath: config.shellPath).lastPathComponent)"
+        let sessionId = CollarCrypto.randomBase64URL(byteCount: 8)
         let session = NativeTerminalSession(
+            sessionId: sessionId,
             mode: mode,
             title: title,
             onOutput: { [weak self] data in
                 Task { @MainActor in
-                    guard let self, let sid = self.terminalSession?.sessionId else { return }
-                    await self.sendTermFrame(["kind": "term_out", "sessionId": sid], binary: data)
+                    guard let self, let cur = self.terminalSession, cur.sessionId == sessionId else { return }
+                    self.enqueueTermSend { [weak self] in
+                        guard let self, let active = self.terminalSession, active.sessionId == sessionId else { return }
+                        guard self.liveViewers["term"] != 0 else { return }
+                        self.termSeq += 1
+                        await self.sendTermFrame([
+                            "kind": "term_out",
+                            "sessionId": sessionId,
+                            "seq": self.termSeq
+                        ], binary: data)
+                    }
+                }
+            },
+            onOSCEvent: { [weak self] ev in
+                Task { @MainActor in
+                    self?.handleTerminalOSCEvent(ev, sessionId: sessionId)
                 }
             },
             onExit: { [weak self] code in
@@ -752,6 +886,10 @@ public final class RoomConnection: ObservableObject {
                     guard let self else { return }
                     let sid = self.terminalSession?.sessionId ?? ""
                     self.terminalSession = nil
+                    self.terminalLeader = TerminalLeaderTracker()
+                    self.terminalAlertTracker = TerminalOSCAlertTracker()
+                    self.termSeq = 0
+                    self.lastTermSendTask = nil
                     self.terminalApprovals = SessionApprovals()
                     self.terminalActive = false
                     if !sid.isEmpty {
@@ -764,6 +902,12 @@ public final class RoomConnection: ObservableObject {
         )
 
         do {
+            terminalLeader = TerminalLeaderTracker(initialCols: 100, initialRows: 30)
+            terminalAlertTracker = TerminalOSCAlertTracker()
+            termSeq = 0
+            lastTermSendTask = nil
+            session.setActive((liveViewers["term"] ?? 1) > 0)
+            session.setHasActiveLeader(false)
             try session.start(shellPath: config.shellPath)
             terminalSession = session
             terminalApprovals = SessionApprovals()
@@ -775,8 +919,9 @@ public final class RoomConnection: ObservableObject {
                 "kind": "term_start",
                 "sessionId": session.sessionId,
                 "mode": mode,
-                "cols": 100,
-                "rows": 30,
+                "cols": terminalLeader.cols,
+                "rows": terminalLeader.rows,
+                "leader": NSNull(),
                 "title": title
             ])
             await sendHostState()
@@ -789,6 +934,10 @@ public final class RoomConnection: ObservableObject {
         guard let t = terminalSession else { return }
         t.stop()
         terminalSession = nil
+        terminalLeader = TerminalLeaderTracker()
+        terminalAlertTracker = TerminalOSCAlertTracker()
+        termSeq = 0
+        lastTermSendTask = nil
         terminalApprovals = SessionApprovals()
         terminalActive = false
     }

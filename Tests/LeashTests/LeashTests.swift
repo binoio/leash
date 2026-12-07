@@ -667,4 +667,115 @@ final class LeashTests: XCTestCase {
                                        signedAt: Double(now), now: Double(now)))
         manager.disconnect(roomId: roomId)
     }
+
+    func testTrimTerminalScrollbackPreservesUTF8AndEscapes() {
+        let emoji = Data("abc😀def".utf8)
+        let trimmedEmoji = trimTerminalScrollback(emoji, maxBytes: 5)
+        XCTAssertEqual(String(data: trimmedEmoji, encoding: .utf8), "def")
+
+        let csi = Data("0123456789\u{1B}[38;5;196mhello".utf8)
+        let trimmedCSI = trimTerminalScrollback(csi, maxBytes: 10)
+        XCTAssertEqual(String(data: trimmedCSI, encoding: .utf8), "hello")
+
+        let osc = Data("prefix\u{1B}]0;title\u{07}ok".utf8)
+        let trimmedOSC = trimTerminalScrollback(osc, maxBytes: 8)
+        XCTAssertEqual(String(data: trimmedOSC, encoding: .utf8), "ok")
+    }
+
+    func testDetectStatelessTerminalQueries() {
+        let replies = detectStatelessTerminalQueries(Data("boot\u{1B}[c\u{1B}[>0c\u{1B}[5n\u{1B}[6n".utf8))
+        XCTAssertEqual(
+            replies.compactMap { String(data: $0, encoding: .ascii) },
+            ["\u{1B}[?62;22c", "\u{1B}[>0;10;1c", "\u{1B}[0n"]
+        )
+    }
+
+    func testTerminalLeaderTrackerAndAutoQueryGating() {
+        let tracker = TerminalLeaderTracker(initialCols: 100, initialRows: 30, idleTimeout: 30)
+        let t0: TimeInterval = 1_000_000
+
+        let r1 = tracker.onResize(viewerId: "laptop", cols: 120, rows: 40, claim: false, now: t0)
+        XCTAssertTrue(r1.changed)
+        XCTAssertEqual(r1.leader, "laptop")
+        XCTAssertEqual(r1.cols, 120)
+
+        let r2 = tracker.onResize(viewerId: "phone", cols: 50, rows: 24, claim: false, now: t0 + 1)
+        XCTAssertFalse(r2.changed)
+        XCTAssertEqual(r2.leader, "laptop")
+
+        let autoPhone = tracker.onInput(viewerId: "phone", auto: true, now: t0 + 2)
+        XCTAssertFalse(autoPhone.accept)
+        XCTAssertEqual(autoPhone.leader, "laptop")
+
+        let autoLaptop = tracker.onInput(viewerId: "laptop", auto: true, now: t0 + 2)
+        XCTAssertTrue(autoLaptop.accept)
+
+        let humanPhone = tracker.onInput(viewerId: "phone", auto: false, now: t0 + 3)
+        XCTAssertTrue(humanPhone.accept)
+        XCTAssertTrue(humanPhone.changed)
+        XCTAssertEqual(humanPhone.leader, "phone")
+        XCTAssertEqual(humanPhone.cols, 50)
+
+        _ = tracker.onFocus(viewerId: "phone", focused: false, now: t0 + 4)
+        let r3 = tracker.onResize(viewerId: "laptop", cols: 130, rows: 42, claim: false, now: t0 + 5)
+        XCTAssertTrue(r3.changed)
+        XCTAssertEqual(r3.leader, "laptop")
+    }
+
+    func testTerminalOSCScannerAndAlertTracker() {
+        let scanner = TerminalOSCScanner()
+        let titleB64 = Data("Claude".utf8).base64EncodedString()
+        let msgB64 = Data("Approve\ntool".utf8).base64EncodedString()
+        let raw = Data("out\u{1B}]7501;state=blocked:kind=permission:progress=50:app=claude:title=\(titleB64):msg=\(msgB64)\u{1B}\\tail".utf8)
+
+        var events: [TerminalOSCEvent] = []
+        var offset = 0
+        while offset < raw.count {
+            let end = min(raw.count, offset + 3)
+            events.append(contentsOf: scanner.feed(raw.subdata(in: offset..<end)))
+            offset = end
+        }
+        XCTAssertEqual(events.count, 1)
+
+        let misc = scanner.feed(Data("\u{1B}]9;4;1;50\u{07}\u{1B}]9;Build done\u{07}\u{1B}]777;notify;Codex;Failed\u{1B}\\".utf8))
+        XCTAssertEqual(misc, [.notify(title: "", msg: "Build done"), .notify(title: "Codex", msg: "Failed")])
+
+        let tracker = TerminalOSCAlertTracker(cooldown: 5)
+        let child = tracker.apply(.status(id: "child-1", state: "blocked", kind: "permission", progress: nil, app: "", title: "", msg: ""), now: 100)
+        XCTAssertFalse(child.statusChanged)
+        XCTAssertNil(tracker.currentStatus)
+
+        let first = tracker.apply(events[0], now: 100)
+        XCTAssertTrue(first.statusChanged)
+        XCTAssertEqual(first.agentStatus?.state, "blocked")
+        XCTAssertEqual(first.agentStatus?.msg, "Approve tool")
+        XCTAssertNotNil(first.alertText)
+
+        let dup = tracker.apply(events[0], now: 102)
+        XCTAssertNil(dup.alertText)
+
+        let cleared = tracker.apply(.status(id: "", state: "clear", kind: nil, progress: nil, app: "", title: "", msg: ""), now: 104)
+        XCTAssertTrue(cleared.statusChanged)
+        XCTAssertNil(tracker.currentStatus)
+    }
+
+    func testRoomConfigTerminalAlertsDefaultsToOptInFalse() throws {
+        let room = JoinedRoomConfig(
+            id: "r1",
+            origin: "https://collar.example.com",
+            roomSecret: "sec",
+            ownerFingerprint: "fp",
+            label: "Lab",
+            hostName: "Mac"
+        )
+        XCTAssertFalse(room.notifyTerminalAlerts)
+
+        // Simulate decoding an older v1.5.0 config JSON without notifyTerminalAlerts
+        let encoded = try JSONEncoder().encode(room)
+        var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        obj.removeValue(forKey: "notifyTerminalAlerts")
+        let legacyData = try JSONSerialization.data(withJSONObject: obj)
+        let decoded = try JSONDecoder().decode(JoinedRoomConfig.self, from: legacyData)
+        XCTAssertFalse(decoded.notifyTerminalAlerts)
+    }
 }

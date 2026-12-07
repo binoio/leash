@@ -15,8 +15,12 @@ public final class NativeTerminalSession {
     private var pendingOut = Data()
     private var flushTimer: DispatchSourceTimer?
     private var stopped = false
+    private var active = true
+    private var hasActiveLeader = false
+    private let oscScanner = TerminalOSCScanner()
 
     private let onOutput: (Data) -> Void
+    private let onOSCEvent: (TerminalOSCEvent) -> Void
     private let onExit: (Int32) -> Void
 
     public init(
@@ -24,12 +28,14 @@ public final class NativeTerminalSession {
         mode: String,
         title: String,
         onOutput: @escaping (Data) -> Void,
+        onOSCEvent: @escaping (TerminalOSCEvent) -> Void = { _ in },
         onExit: @escaping (Int32) -> Void
     ) {
         self.sessionId = sessionId
         self.mode = mode
         self.title = title
         self.onOutput = onOutput
+        self.onOSCEvent = onOSCEvent
         self.onExit = onExit
     }
 
@@ -107,13 +113,53 @@ public final class NativeTerminalSession {
         }
     }
 
+    public func setActive(_ isActive: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.active = isActive
+            if !isActive {
+                self.flushTimer?.cancel()
+                self.flushTimer = nil
+                self.pendingOut.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    public func setHasActiveLeader(_ hasLeader: Bool) {
+        queue.async { [weak self] in
+            self?.hasActiveLeader = hasLeader
+        }
+    }
+
+    public func flushNow() {
+        queue.sync {
+            flushPending()
+        }
+    }
+
     public func snapshotScrollback() -> Data {
-        queue.sync { scrollback }
+        queue.sync {
+            flushPending()
+            return scrollback
+        }
     }
 
     public func stop() {
         queue.async { [weak self] in
             self?.teardown(sendTerminate: true)
+        }
+    }
+
+    private func writeRawLocked(_ data: Data) {
+        guard masterFd >= 0, !stopped else { return }
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let n = Darwin.write(self.masterFd, base.advanced(by: offset), data.count - offset)
+                if n <= 0 { break }
+                offset += n
+            }
         }
     }
 
@@ -126,8 +172,17 @@ public final class NativeTerminalSession {
                 let chunk = Data(buf[0..<n])
                 scrollback.append(chunk)
                 if scrollback.count > maxScrollback {
-                    scrollback = scrollback.suffix(maxScrollback)
+                    scrollback = trimTerminalScrollback(scrollback, maxBytes: maxScrollback)
                 }
+                for ev in oscScanner.feed(chunk) {
+                    onOSCEvent(ev)
+                }
+                if !hasActiveLeader {
+                    for reply in detectStatelessTerminalQueries(chunk) {
+                        writeRawLocked(reply)
+                    }
+                }
+                guard active else { continue }
                 pendingOut.append(chunk)
                 // Batch output into ~8 frames/s at most: each frame costs an envelope, and a
                 // full-screen redraw (top, vim) arrives as many small writes.
