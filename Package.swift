@@ -23,6 +23,7 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Security"),
                 .linkedFramework("ServiceManagement")
             ]
         ),

@@ -661,6 +661,9 @@ final class LeashTests: XCTestCase {
         XCTAssertEqual(granted, 201)
         var snapReq = URLRequest(url: URL(string: "\(relay)/api/rooms/\(roomId)/device-access?subject=\(mac.kid!)")!)
         snapReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let (_, unauthResp) = try await URLSession.shared.data(for: snapReq)
+        XCTAssertEqual((unauthResp as? HTTPURLResponse)?.statusCode, 403, "invite-only /device-access requires membership")
+        snapReq.setValue(try owner.authToken(roomId: roomId), forHTTPHeaderField: "X-Collar-Auth")
         let (snapData, _) = try await URLSession.shared.data(for: snapReq)
         let snapshot = try JSONDecoder().decode(DeviceAccessSnapshot.self, from: snapData)
         XCTAssertTrue(snapshot.permits(room: roomId, ownerFingerprint: owner.kid!, subject: mac.kid!, grantID: grantId,
@@ -694,32 +697,47 @@ final class LeashTests: XCTestCase {
         let tracker = TerminalLeaderTracker(initialCols: 100, initialRows: 30, idleTimeout: 30)
         let t0: TimeInterval = 1_000_000
 
-        let r1 = tracker.onResize(viewerId: "laptop", cols: 120, rows: 40, claim: false, now: t0)
+        let r1 = tracker.onResize(senderId: "opA", viewerId: "laptop", cols: 120, rows: 40, claim: false, now: t0)
         XCTAssertTrue(r1.changed)
         XCTAssertEqual(r1.leader, "laptop")
         XCTAssertEqual(r1.cols, 120)
 
-        let r2 = tracker.onResize(viewerId: "phone", cols: 50, rows: 24, claim: false, now: t0 + 1)
+        // Another operator spoofing opA's viewerId cannot inject auto input or release opA's focus.
+        let spoofAuto = tracker.onInput(senderId: "opB", viewerId: "laptop", auto: true, now: t0 + 0.5)
+        XCTAssertFalse(spoofAuto.accept)
+        _ = tracker.onFocus(senderId: "opB", viewerId: "laptop", focused: false, now: t0 + 0.6)
+        XCTAssertTrue(tracker.hasActiveLeader(now: t0 + 0.7))
+
+        let r2 = tracker.onResize(senderId: "opB", viewerId: "phone", cols: 50, rows: 24, claim: false, now: t0 + 1)
         XCTAssertFalse(r2.changed)
         XCTAssertEqual(r2.leader, "laptop")
 
-        let autoPhone = tracker.onInput(viewerId: "phone", auto: true, now: t0 + 2)
+        let autoPhone = tracker.onInput(senderId: "opB", viewerId: "phone", auto: true, now: t0 + 2)
         XCTAssertFalse(autoPhone.accept)
         XCTAssertEqual(autoPhone.leader, "laptop")
 
-        let autoLaptop = tracker.onInput(viewerId: "laptop", auto: true, now: t0 + 2)
+        let autoLaptop = tracker.onInput(senderId: "opA", viewerId: "laptop", auto: true, now: t0 + 2)
         XCTAssertTrue(autoLaptop.accept)
 
-        let humanPhone = tracker.onInput(viewerId: "phone", auto: false, now: t0 + 3)
+        let humanPhone = tracker.onInput(senderId: "opB", viewerId: "phone", auto: false, now: t0 + 3)
         XCTAssertTrue(humanPhone.accept)
         XCTAssertTrue(humanPhone.changed)
         XCTAssertEqual(humanPhone.leader, "phone")
         XCTAssertEqual(humanPhone.cols, 50)
 
-        _ = tracker.onFocus(viewerId: "phone", focused: false, now: t0 + 4)
-        let r3 = tracker.onResize(viewerId: "laptop", cols: 130, rows: 42, claim: false, now: t0 + 5)
+        _ = tracker.onFocus(senderId: "opB", viewerId: "phone", focused: false, now: t0 + 4)
+        let r3 = tracker.onResize(senderId: "opA", viewerId: "laptop", cols: 130, rows: 42, claim: false, now: t0 + 5)
         XCTAssertTrue(r3.changed)
         XCTAssertEqual(r3.leader, "laptop")
+    }
+
+    func testTerminalSyncRateLimiterBlocksFloods() {
+        let limiter = TerminalSyncRateLimiter(perSender: 1.0, globalWindow: 1.0, maxGlobal: 2)
+        XCTAssertTrue(limiter.allow(senderId: "guest-1", now: 100.0))
+        XCTAssertFalse(limiter.allow(senderId: "guest-1", now: 100.2))
+        XCTAssertTrue(limiter.allow(senderId: "guest-2", now: 100.3))
+        XCTAssertFalse(limiter.allow(senderId: "guest-3", now: 100.4))
+        XCTAssertTrue(limiter.allow(senderId: "guest-1", now: 101.1))
     }
 
     func testTerminalOSCScannerAndAlertTracker() {
@@ -740,7 +758,7 @@ final class LeashTests: XCTestCase {
         let misc = scanner.feed(Data("\u{1B}]9;4;1;50\u{07}\u{1B}]9;Build done\u{07}\u{1B}]777;notify;Codex;Failed\u{1B}\\".utf8))
         XCTAssertEqual(misc, [.notify(title: "", msg: "Build done"), .notify(title: "Codex", msg: "Failed")])
 
-        let tracker = TerminalOSCAlertTracker(cooldown: 5)
+        let tracker = TerminalOSCAlertTracker(cooldown: 5, globalCooldown: 15)
         let child = tracker.apply(.status(id: "child-1", state: "blocked", kind: "permission", progress: nil, app: "", title: "", msg: ""), now: 100)
         XCTAssertFalse(child.statusChanged)
         XCTAssertNil(tracker.currentStatus)
@@ -749,14 +767,60 @@ final class LeashTests: XCTestCase {
         XCTAssertTrue(first.statusChanged)
         XCTAssertEqual(first.agentStatus?.state, "blocked")
         XCTAssertEqual(first.agentStatus?.msg, "Approve tool")
-        XCTAssertNotNil(first.alertText)
+        XCTAssertEqual(first.alertText?.hasPrefix("[terminal]"), true)
 
         let dup = tracker.apply(events[0], now: 102)
         XCTAssertNil(dup.alertText)
 
-        let cleared = tracker.apply(.status(id: "", state: "clear", kind: nil, progress: nil, app: "", title: "", msg: ""), now: 104)
+        // Varying text still respects global push cooldown.
+        let varied = tracker.apply(.notify(title: "Other", msg: "Spam"), now: 105)
+        XCTAssertNil(varied.alertText)
+
+        let later = tracker.apply(.notify(title: "Other", msg: "Allowed"), now: 116)
+        XCTAssertEqual(later.alertText?.contains("Allowed"), true)
+
+        let cleared = tracker.apply(.status(id: "", state: "clear", kind: nil, progress: nil, app: "", title: "", msg: ""), now: 118)
         XCTAssertTrue(cleared.statusChanged)
         XCTAssertNil(tracker.currentStatus)
+    }
+
+    func testConfigStoreRedactsSecretsOnDiskAndMigratesLegacyPlaintext() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("leash-keychain-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let secrets = InMemoryRoomSecretStore()
+        let store = LeashConfigStore(directory: dir, secretStore: secrets)
+        let room = JoinedRoomConfig(
+            id: "room-secret-test",
+            origin: "https://collar.example.com",
+            roomSecret: "SUPER_SECRET_ROOM_KEY",
+            ownerFingerprint: "owner-fp",
+            label: "Secure",
+            hostName: "Mac"
+        )
+        store.save(LeashStoreData(rooms: [room]))
+
+        // Verify disk JSON contains NO secret material.
+        let rawDisk = try String(contentsOf: store.fileURL, encoding: .utf8)
+        XCTAssertFalse(rawDisk.contains("SUPER_SECRET_ROOM_KEY"))
+        XCTAssertFalse(rawDisk.contains(room.identity.privSeed))
+
+        // Hydrates cleanly from secret store.
+        let reloaded = store.load()
+        XCTAssertEqual(reloaded.rooms.first?.roomSecret, "SUPER_SECRET_ROOM_KEY")
+        XCTAssertEqual(reloaded.rooms.first?.identity.privSeed, room.identity.privSeed)
+
+        // Simulate legacy plaintext config.json and verify automatic migration removes secrets from disk.
+        let legacyStore = LeashStoreData(rooms: [room])
+        let legacyJSON = try JSONEncoder().encode(legacyStore)
+        try legacyJSON.write(to: store.fileURL)
+        let freshSecrets = InMemoryRoomSecretStore()
+        let migrator = LeashConfigStore(directory: dir, secretStore: freshSecrets)
+        let migrated = migrator.load()
+        XCTAssertEqual(migrated.rooms.first?.roomSecret, "SUPER_SECRET_ROOM_KEY")
+        let afterDisk = try String(contentsOf: store.fileURL, encoding: .utf8)
+        XCTAssertFalse(afterDisk.contains("SUPER_SECRET_ROOM_KEY"))
+        XCTAssertFalse(afterDisk.contains(room.identity.privSeed))
     }
 
     func testRoomConfigTerminalAlertsDefaultsToOptInFalse() throws {

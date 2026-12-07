@@ -214,6 +214,7 @@ public final class LeashManager: ObservableObject {
                 connectionCancellables.removeValue(forKey: roomId)
             }
             rooms.removeAll { $0.id == roomId }
+            store.deleteSecrets(roomId: roomId)
             persist()
             updateSleepAssertion()
         }
@@ -248,6 +249,7 @@ public final class LeashManager: ObservableObject {
             self.connections.removeValue(forKey: roomId)
             self.connectionCancellables.removeValue(forKey: roomId)
             self.rooms.removeAll { $0.id == roomId }
+            self.store.deleteSecrets(roomId: roomId)
             self.fadingRoomIDs.remove(roomId)
             self.persist()
             self.updateSleepAssertion()

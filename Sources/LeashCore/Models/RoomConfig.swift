@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 public enum AppPresentationMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case dockOnly
@@ -138,19 +139,155 @@ public struct LeashStoreData: Codable, Equatable, Sendable {
     }
 }
 
+public struct RoomSecretBundle: Codable, Equatable, Sendable {
+    public let roomSecret: String
+    public let privSeed: String
+    public let pqSeed: String?
+
+    public init(roomSecret: String, privSeed: String, pqSeed: String?) {
+        self.roomSecret = roomSecret
+        self.privSeed = privSeed
+        self.pqSeed = pqSeed
+    }
+}
+
+public protocol RoomSecretStore: Sendable {
+    func load(roomId: String) -> RoomSecretBundle?
+    @discardableResult func save(_ bundle: RoomSecretBundle, for roomId: String) -> Bool
+    func delete(roomId: String)
+}
+
+/// Stores per-room secrets (`roomSecret`, Ed25519 `privSeed`, ML-DSA `pqSeed`) in the macOS
+/// login Keychain instead of plaintext JSON on disk.
+public final class KeychainRoomSecretStore: RoomSecretStore, @unchecked Sendable {
+    private let service: String
+
+    public init(service: String = "io.binoio.Leash.room-secrets") {
+        self.service = service
+    }
+
+    public func load(roomId: String) -> RoomSecretBundle? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: roomId,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return try? JSONDecoder().decode(RoomSecretBundle.self, from: data)
+    }
+
+    @discardableResult
+    public func save(_ bundle: RoomSecretBundle, for roomId: String) -> Bool {
+        guard let data = try? JSONEncoder().encode(bundle) else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: roomId,
+        ]
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecSuccess { return true }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    public func delete(roomId: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: roomId,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+public final class InMemoryRoomSecretStore: RoomSecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: RoomSecretBundle] = [:]
+
+    public init() {}
+
+    public func load(roomId: String) -> RoomSecretBundle? {
+        lock.withLock { items[roomId] }
+    }
+
+    @discardableResult
+    public func save(_ bundle: RoomSecretBundle, for roomId: String) -> Bool {
+        lock.withLock { items[roomId] = bundle }
+        return true
+    }
+
+    public func delete(roomId: String) {
+        lock.withLock { _ = items.removeValue(forKey: roomId) }
+    }
+}
+
 public final class LeashConfigStore {
     public let fileURL: URL
+    private let secretStore: RoomSecretStore
 
-    public init(directory: URL? = nil) {
+    public init(directory: URL? = nil, secretStore: RoomSecretStore? = nil) {
         let base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("Leash", isDirectory: true)
         self.fileURL = base.appendingPathComponent("config.json")
+        if let secretStore {
+            self.secretStore = secretStore
+        } else if directory == nil {
+            self.secretStore = KeychainRoomSecretStore()
+        } else {
+            self.secretStore = InMemoryRoomSecretStore()
+        }
+    }
+
+    public func deleteSecrets(roomId: String) {
+        secretStore.delete(roomId: roomId)
     }
 
     public func load() -> LeashStoreData {
         guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode(LeashStoreData.self, from: data) else {
+              var decoded = try? JSONDecoder().decode(LeashStoreData.self, from: data) else {
             return LeashStoreData()
+        }
+        var migrated = false
+        for i in decoded.rooms.indices {
+            let room = decoded.rooms[i]
+            let hasInlineSecrets = !room.roomSecret.isEmpty || !room.identity.privSeed.isEmpty || (room.identity.pqSeed?.isEmpty == false)
+            if let stored = secretStore.load(roomId: room.id) {
+                decoded.rooms[i].roomSecret = stored.roomSecret
+                decoded.rooms[i].identity = CollarIdentity(
+                    pubKey: room.identity.pubKey,
+                    privSeed: stored.privSeed,
+                    fingerprint: room.identity.fingerprint,
+                    pqSeed: stored.pqSeed,
+                    pqPub: room.identity.pqPub,
+                    kid: room.identity.kid
+                )
+                if hasInlineSecrets { migrated = true }
+            } else if hasInlineSecrets {
+                let bundle = RoomSecretBundle(
+                    roomSecret: room.roomSecret,
+                    privSeed: room.identity.privSeed,
+                    pqSeed: room.identity.pqSeed
+                )
+                if secretStore.save(bundle, for: room.id) {
+                    migrated = true
+                }
+            }
+        }
+        if migrated {
+            save(decoded)
         }
         return decoded
     }
@@ -158,9 +295,31 @@ public final class LeashConfigStore {
     public func save(_ store: LeashStoreData) {
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        var toWrite = store
+        for i in toWrite.rooms.indices {
+            let room = toWrite.rooms[i]
+            let bundle = RoomSecretBundle(
+                roomSecret: room.roomSecret,
+                privSeed: room.identity.privSeed,
+                pqSeed: room.identity.pqSeed
+            )
+            if secretStore.save(bundle, for: room.id) {
+                toWrite.rooms[i].roomSecret = ""
+                toWrite.rooms[i].identity = CollarIdentity(
+                    pubKey: room.identity.pubKey,
+                    privSeed: "",
+                    fingerprint: room.identity.fingerprint,
+                    pqSeed: nil,
+                    pqPub: room.identity.pqPub,
+                    kid: room.identity.kid
+                )
+            }
+        }
+
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(store) {
+        if let data = try? encoder.encode(toWrite) {
             try? data.write(to: fileURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         }

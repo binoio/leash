@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.6.1</title></head>
+  <body>
+    <h2>Leash 1.6.1</h2>
+    <ul>
+      <li><strong>macOS Keychain secret storage</strong>: per-room secrets and private signing seeds now live in the macOS Keychain instead of plaintext <code>config.json</code>, with automatic migration on launch.</li>
+      <li><strong>Authenticated device-access checks</strong>: sends <code>X-Collar-Auth</code> when verifying operator grants in invite-only rooms.</li>
+      <li><strong>Hardened terminal protocol</strong>: binds leadership to <code>(senderId, viewerId)</code>, rate-limits <code>term_sync</code> and echoes one-time <code>syncId</code> nonces, adds a 15s global cooldown for opt-in OSC alerts, caps headless startup probe replies, and enforces freshness timestamps on all ephemeral frames.</li>
+    </ul>
+  </body>
+</html>
