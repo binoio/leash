@@ -183,6 +183,8 @@ private struct RoomCardView: View {
                     Toggle("Auto-Approve Authorized Devices", isOn: binding(\.autoApproveRemoteControl))
                     Toggle("Auto-Join", isOn: binding(\.autoJoin))
                         .help("Connect to this room automatically when Leash launches")
+                    Toggle("Terminal Alerts", isOn: binding(\.notifyTerminalAlerts))
+                        .help("Send Web Push alerts when a terminal program emits OSC 7501 blocked/error or OSC 9/777 notifications")
                     Spacer()
                     Button {
                         if let url = URL(string: connection.config.canonicalURL) {
@@ -242,6 +244,7 @@ private struct JoinRoomSheet: View {
     @State private var allowInteractiveControl: Bool = true
     @State private var autoApproveRemoteControl: Bool = true
     @State private var autoJoin: Bool = false
+    @State private var notifyTerminalAlerts: Bool = false
     @State private var errorMessage: String?
     @State private var joining = false
 
@@ -309,6 +312,7 @@ private struct JoinRoomSheet: View {
                     Toggle("Allow Interactive Remote Control (authorized keyboard & pointer)", isOn: $allowInteractiveControl)
                     Toggle("Auto-approve remote control requests from authorized devices", isOn: $autoApproveRemoteControl)
                     Toggle("Auto-join this room when Leash launches", isOn: $autoJoin)
+                    Toggle("Push terminal status alerts (OSC 7501 / 9 / 777)", isOn: $notifyTerminalAlerts)
                 }
                 .padding(6)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -351,7 +355,8 @@ private struct JoinRoomSheet: View {
                             allowScreen: allowScreen,
                             allowInteractiveControl: allowInteractiveControl,
                             autoApproveRemoteControl: autoApproveRemoteControl,
-                            autoJoin: autoJoin
+                            autoJoin: autoJoin,
+                            notifyTerminalAlerts: notifyTerminalAlerts
                         )
                         dismiss()
                     } catch {
@@ -387,6 +392,7 @@ private struct JoinRoomSheet: View {
         allowInteractiveControl = false
         autoApproveRemoteControl = false
         autoJoin = false
+        notifyTerminalAlerts = false
         errorMessage = nil
     }
 }

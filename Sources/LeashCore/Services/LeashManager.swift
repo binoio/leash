@@ -132,7 +132,8 @@ public final class LeashManager: ObservableObject {
         allowScreen: Bool,
         allowInteractiveControl: Bool,
         autoApproveRemoteControl: Bool,
-        autoJoin: Bool = false
+        autoJoin: Bool = false,
+        notifyTerminalAlerts: Bool = false
     ) async throws {
         let parsed = try ParsedRoomLink.parse(rawURL)
         // Keep this Mac's key for a room it already joined; a new room gets a new key.
@@ -158,6 +159,7 @@ public final class LeashManager: ObservableObject {
             rooms[idx].allowInteractiveControl = allowInteractiveControl
             rooms[idx].autoApproveRemoteControl = autoApproveRemoteControl
             rooms[idx].autoJoin = autoJoin
+            rooms[idx].notifyTerminalAlerts = notifyTerminalAlerts
             connections[parsed.roomId]?.updateConfig(rooms[idx])
             connections[parsed.roomId]?.connect()
         } else {
@@ -173,7 +175,8 @@ public final class LeashManager: ObservableObject {
                 allowScreen: allowScreen,
                 allowInteractiveControl: allowInteractiveControl,
                 autoApproveRemoteControl: autoApproveRemoteControl,
-                autoJoin: autoJoin
+                autoJoin: autoJoin,
+                notifyTerminalAlerts: notifyTerminalAlerts
             )
             rooms.insert(room, at: 0)
             let conn = RoomConnection(config: room)

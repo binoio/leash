@@ -37,6 +37,7 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
     public var allowInteractiveControl: Bool   // true => --rw, false => --ro
     public var autoApproveRemoteControl: Bool  // true => start immediately for [owner], false => prompt locally
     public var autoJoin: Bool                  // connect automatically when Leash launches
+    public var notifyTerminalAlerts: Bool      // opt-in Web Push for OSC 7501/9/777 terminal alerts
     public var shellPath: String
     public var screenFPS: Int
     public var screenMaxWidth: Int
@@ -54,6 +55,7 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
         allowInteractiveControl: Bool = true,
         autoApproveRemoteControl: Bool = true,
         autoJoin: Bool = false,
+        notifyTerminalAlerts: Bool = false,
         shellPath: String = "/bin/zsh",
         screenFPS: Int = 5,
         screenMaxWidth: Int = 1280
@@ -70,6 +72,7 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
         self.allowInteractiveControl = allowInteractiveControl
         self.autoApproveRemoteControl = autoApproveRemoteControl
         self.autoJoin = autoJoin
+        self.notifyTerminalAlerts = notifyTerminalAlerts
         self.shellPath = shellPath
         self.screenFPS = screenFPS
         self.screenMaxWidth = screenMaxWidth
@@ -78,7 +81,7 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, origin, roomSecret, ownerFingerprint, label, hostName, identity
         case allowTerminal, allowScreen, allowInteractiveControl, autoApproveRemoteControl
-        case autoJoin, shellPath, screenFPS, screenMaxWidth
+        case autoJoin, notifyTerminalAlerts, shellPath, screenFPS, screenMaxWidth
     }
 
     // 1.0.0 stored an implicit `autoConnect: true` on every room; it is intentionally
@@ -97,6 +100,7 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
         self.allowInteractiveControl = try c.decodeIfPresent(Bool.self, forKey: .allowInteractiveControl) ?? true
         self.autoApproveRemoteControl = try c.decodeIfPresent(Bool.self, forKey: .autoApproveRemoteControl) ?? true
         self.autoJoin = try c.decodeIfPresent(Bool.self, forKey: .autoJoin) ?? false
+        self.notifyTerminalAlerts = try c.decodeIfPresent(Bool.self, forKey: .notifyTerminalAlerts) ?? false
         self.shellPath = try c.decodeIfPresent(String.self, forKey: .shellPath) ?? "/bin/zsh"
         self.screenFPS = try c.decodeIfPresent(Int.self, forKey: .screenFPS) ?? 5
         self.screenMaxWidth = try c.decodeIfPresent(Int.self, forKey: .screenMaxWidth) ?? 1280
