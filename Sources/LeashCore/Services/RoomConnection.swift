@@ -57,6 +57,7 @@ public final class RoomConnection: ObservableObject {
 
     private var terminalSession: NativeTerminalSession?
     private var terminalLeader = TerminalLeaderTracker()
+    private var terminalSyncLimiter = TerminalSyncRateLimiter()
     private var terminalAlertTracker = TerminalOSCAlertTracker()
     private var termSeq: Int = 0
     private var lastTermSendTask: Task<Void, Never>?
@@ -625,9 +626,9 @@ public final class RoomConnection: ObservableObject {
 
         if dec.senderFingerprint == config.identity.fingerprint { return }
 
-        // Freshness check for ephemeral frames
-        if event == "term" || event == "screen",
-           let ts = dec.payload["ts"] as? Double {
+        // Freshness check for all ephemeral frames (including owner frames).
+        if event == "term" || event == "screen" {
+            guard let ts = dec.payload["ts"] as? Double else { return }
             let ageSec = abs(Date().timeIntervalSince1970 - ts / 1000.0)
             if ageSec > 120 { return }
         }
@@ -651,7 +652,9 @@ public final class RoomConnection: ObservableObject {
         if kind == "host_sync" || kind == "term_sync" || kind == "screen_sync" {
             await sendHostState()
             if kind == "term_sync", let t = terminalSession {
-                let targetViewer = (dec.payload["viewerId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                guard terminalSyncLimiter.allow(senderId: dec.senderId) else { return }
+                let targetViewer = (dec.payload["viewerId"] as? String).flatMap { !$0.isEmpty && $0.count <= 32 ? $0 : nil }
+                let syncId = (dec.payload["syncId"] as? String).flatMap { !$0.isEmpty && $0.count <= 32 ? $0 : nil }
                 // Avoid dropping a snapshot when term_sync races ahead of live_viewers: {term: 1}.
                 if liveViewers["term"] == 0 { liveViewers.removeValue(forKey: "term") }
                 t.setActive(true)
@@ -672,6 +675,7 @@ public final class RoomConnection: ObservableObject {
                             "leader": self.terminalLeader.leaderId ?? NSNull()
                         ]
                         if let targetViewer { header["targetViewer"] = targetViewer }
+                        if let syncId { header["syncId"] = syncId }
                         await self.sendTermFrame(header, binary: sb)
                     }
                 }
@@ -736,7 +740,7 @@ public final class RoomConnection: ObservableObject {
                   terminalSession === t else { return }
             let viewerId = dec.payload["viewerId"] as? String
             let isAuto = (dec.payload["auto"] as? Bool) ?? false
-            let update = terminalLeader.onInput(viewerId: viewerId, auto: isAuto)
+            let update = terminalLeader.onInput(senderId: dec.senderId, viewerId: viewerId, auto: isAuto)
             guard update.accept else { return }
             emitTerminalGridUpdate(update, session: t)
             t.writeInput(bytes)
@@ -751,7 +755,7 @@ public final class RoomConnection: ObservableObject {
             let rows = (dec.payload["rows"] as? Int) ?? Int((dec.payload["rows"] as? Double) ?? 30)
             let viewerId = dec.payload["viewerId"] as? String
             let claim = (dec.payload["claim"] as? Bool) ?? true
-            let update = terminalLeader.onResize(viewerId: viewerId, cols: cols, rows: rows, claim: claim)
+            let update = terminalLeader.onResize(senderId: dec.senderId, viewerId: viewerId, cols: cols, rows: rows, claim: claim)
             emitTerminalGridUpdate(update, session: t)
         case "term_focus":
             guard config.allowInteractiveControl, event == "term",
@@ -762,7 +766,7 @@ public final class RoomConnection: ObservableObject {
                   terminalSession === t else { return }
             let viewerId = dec.payload["viewerId"] as? String
             let focused = (dec.payload["focused"] as? Bool) ?? false
-            let update = terminalLeader.onFocus(viewerId: viewerId, focused: focused)
+            let update = terminalLeader.onFocus(senderId: dec.senderId, viewerId: viewerId, focused: focused)
             emitTerminalGridUpdate(update, session: t)
         case "screen_input":
             guard config.allowInteractiveControl, event == "screen",
@@ -787,7 +791,8 @@ public final class RoomConnection: ObservableObject {
               var url = URLComponents(string: "\(config.origin)/api/rooms/\(config.id)/device-access") else { return false }
         url.queryItems = [URLQueryItem(name: "subject", value: dec.senderId)]
         guard let endpoint = url.url else { return false }
-        let request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3)
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3)
+        authorize(&request)
         do {
             let (data, response) = try await urlSession.data(for: request)
             let now = Date().timeIntervalSince1970 * 1000
@@ -903,6 +908,7 @@ public final class RoomConnection: ObservableObject {
 
         do {
             terminalLeader = TerminalLeaderTracker(initialCols: 100, initialRows: 30)
+            terminalSyncLimiter = TerminalSyncRateLimiter()
             terminalAlertTracker = TerminalOSCAlertTracker()
             termSeq = 0
             lastTermSendTask = nil

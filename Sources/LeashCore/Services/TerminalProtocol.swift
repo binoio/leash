@@ -115,6 +115,7 @@ public struct TerminalGridUpdate: Equatable, Sendable {
 public final class TerminalLeaderTracker {
     public private(set) var cols: Int
     public private(set) var rows: Int
+    private var leaderKey: String?
     public private(set) var leaderId: String?
     private var leaderFocused: Bool = false
     private var leaderActiveAt: TimeInterval = 0
@@ -130,14 +131,19 @@ public final class TerminalLeaderTracker {
     public static func clampCols(_ c: Int) -> Int { max(20, min(400, c)) }
     public static func clampRows(_ r: Int) -> Int { max(5, min(200, r)) }
 
+    private static func compositeKey(senderId: String?, viewerId: String?) -> String? {
+        guard let vid = viewerId, !vid.isEmpty else { return nil }
+        return "\(senderId ?? ""):\(vid)"
+    }
+
     private func isLeaderStale(now: TimeInterval) -> Bool {
-        guard leaderId != nil else { return true }
+        guard leaderKey != nil else { return true }
         if !leaderFocused { return true }
         return (now - leaderActiveAt) > idleTimeout
     }
 
     public func hasActiveLeader(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
-        leaderId != nil && !isLeaderStale(now: now)
+        leaderKey != nil && !isLeaderStale(now: now)
     }
 
     private func applyGrid(cols nextCols: Int, rows nextRows: Int) -> Bool {
@@ -148,6 +154,7 @@ public final class TerminalLeaderTracker {
     }
 
     public func onResize(
+        senderId: String? = nil,
         viewerId: String?,
         cols rawCols: Int,
         rows rawRows: Int,
@@ -157,16 +164,19 @@ public final class TerminalLeaderTracker {
         let nextCols = Self.clampCols(rawCols)
         let nextRows = Self.clampRows(rawRows)
         let vid = (viewerId?.isEmpty == false) ? viewerId : nil
-        if let vid { preferredSizes[vid] = (nextCols, nextRows) }
+        let key = Self.compositeKey(senderId: senderId, viewerId: vid)
+        if let key { preferredSizes[key] = (nextCols, nextRows) }
 
-        let prevLeader = leaderId
+        let prevKey = leaderKey
         var changed = false
-        if claim || (vid != nil && vid == leaderId) || isLeaderStale(now: now) {
-            if let vid {
+        if claim || (key != nil && key == leaderKey) || isLeaderStale(now: now) {
+            if let key {
+                leaderKey = key
                 leaderId = vid
                 leaderFocused = true
                 leaderActiveAt = now
             } else if claim {
+                leaderKey = nil
                 leaderId = nil
                 leaderFocused = false
             }
@@ -176,7 +186,7 @@ public final class TerminalLeaderTracker {
         return TerminalGridUpdate(
             accept: true,
             changed: changed,
-            leaderChanged: leaderId != prevLeader,
+            leaderChanged: leaderKey != prevKey,
             cols: cols,
             rows: rows,
             leader: leaderId
@@ -184,29 +194,32 @@ public final class TerminalLeaderTracker {
     }
 
     public func onFocus(
+        senderId: String? = nil,
         viewerId: String?,
         focused: Bool,
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> TerminalGridUpdate {
         let vid = (viewerId?.isEmpty == false) ? viewerId : nil
-        let prevLeader = leaderId
+        let key = Self.compositeKey(senderId: senderId, viewerId: vid)
+        let prevKey = leaderKey
         var changed = false
 
-        if focused, let vid {
+        if focused, let key {
+            leaderKey = key
             leaderId = vid
             leaderFocused = true
             leaderActiveAt = now
-            if let pref = preferredSizes[vid] {
+            if let pref = preferredSizes[key] {
                 changed = applyGrid(cols: pref.cols, rows: pref.rows)
             }
-        } else if !focused, let vid, vid == leaderId {
+        } else if !focused, let key, key == leaderKey {
             leaderFocused = false
         }
 
         return TerminalGridUpdate(
             accept: true,
             changed: changed,
-            leaderChanged: leaderId != prevLeader,
+            leaderChanged: leaderKey != prevKey,
             cols: cols,
             rows: rows,
             leader: leaderId
@@ -214,13 +227,15 @@ public final class TerminalLeaderTracker {
     }
 
     public func onInput(
+        senderId: String? = nil,
         viewerId: String?,
         auto: Bool,
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> TerminalGridUpdate {
         let vid = (viewerId?.isEmpty == false) ? viewerId : nil
+        let key = Self.compositeKey(senderId: senderId, viewerId: vid)
         if auto {
-            let accept = (leaderId == nil) || (vid != nil && vid == leaderId)
+            let accept = (leaderKey == nil) || (key != nil && key == leaderKey)
             return TerminalGridUpdate(
                 accept: accept,
                 changed: false,
@@ -231,13 +246,14 @@ public final class TerminalLeaderTracker {
             )
         }
 
-        let prevLeader = leaderId
+        let prevKey = leaderKey
         var changed = false
-        if let vid {
+        if let key {
+            leaderKey = key
             leaderId = vid
             leaderFocused = true
             leaderActiveAt = now
-            if let pref = preferredSizes[vid] {
+            if let pref = preferredSizes[key] {
                 changed = applyGrid(cols: pref.cols, rows: pref.rows)
             }
         }
@@ -245,11 +261,40 @@ public final class TerminalLeaderTracker {
         return TerminalGridUpdate(
             accept: true,
             changed: changed,
-            leaderChanged: leaderId != prevLeader,
+            leaderChanged: leaderKey != prevKey,
             cols: cols,
             rows: rows,
             leader: leaderId
         )
+    }
+}
+
+// MARK: - Sync Rate Limiter
+
+public final class TerminalSyncRateLimiter {
+    private var lastBySender: [String: TimeInterval] = [:]
+    private var recentGlobal: [TimeInterval] = []
+    private let perSender: TimeInterval
+    private let globalWindow: TimeInterval
+    private let maxGlobal: Int
+
+    public init(perSender: TimeInterval = 1.0, globalWindow: TimeInterval = 1.0, maxGlobal: Int = 2) {
+        self.perSender = perSender
+        self.globalWindow = globalWindow
+        self.maxGlobal = maxGlobal
+    }
+
+    public func allow(senderId: String?, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        let key = (senderId?.isEmpty == false) ? senderId! : "_anon"
+        if let prev = lastBySender[key], (now - prev) < perSender { return false }
+        recentGlobal.removeAll { (now - $0) >= globalWindow }
+        if recentGlobal.count >= maxGlobal { return false }
+        lastBySender[key] = now
+        if lastBySender.count > 256, let oldest = lastBySender.min(by: { $0.value < $1.value })?.key {
+            lastBySender.removeValue(forKey: oldest)
+        }
+        recentGlobal.append(now)
+        return true
     }
 }
 
@@ -460,15 +505,27 @@ public final class TerminalOSCAlertTracker {
     public private(set) var currentStatus: TerminalAgentStatus?
     private var lastAlertKey: String = ""
     private var lastAlertAt: TimeInterval = 0
+    private var lastGlobalAlertAt: TimeInterval = -.infinity
     private let cooldown: TimeInterval
+    private let globalCooldown: TimeInterval
 
-    public init(cooldown: TimeInterval = 5) {
+    public init(cooldown: TimeInterval = 5, globalCooldown: TimeInterval = 15) {
         self.cooldown = cooldown
+        self.globalCooldown = globalCooldown
     }
 
     private static func formatAlert(prefix: String, title: String?, msg: String?) -> String {
         let parts = [title, msg].compactMap { ($0?.isEmpty == false) ? $0 : nil }.joined(separator: ": ")
         return parts.isEmpty ? prefix : "\(prefix) — \(parts)"
+    }
+
+    private func tryEmitAlert(key: String, candidate: String, now: TimeInterval) -> String? {
+        if (now - lastGlobalAlertAt) < globalCooldown { return nil }
+        if key == lastAlertKey && (now - lastAlertAt) < cooldown { return nil }
+        lastAlertKey = key
+        lastAlertAt = now
+        lastGlobalAlertAt = now
+        return candidate
     }
 
     public func apply(_ event: TerminalOSCEvent, now: TimeInterval = Date().timeIntervalSince1970) -> TerminalOSCAlertResult {
@@ -507,24 +564,18 @@ public final class TerminalOSCAlertTracker {
                 statusChanged = !same
                 if (state == "blocked" || state == "error") && (prevState != state || statusChanged) {
                     let label = state == "blocked"
-                        ? "Terminal needs attention\(kind.map { " (\($0))" } ?? "")"
-                        : "Terminal reported an error"
+                        ? "[terminal] Needs attention\(kind.map { " (\($0))" } ?? "")"
+                        : "[terminal] Reported an error"
                     let key = "7501:\(state):\(kind ?? ""):\(title):\(msg)"
-                    if key != lastAlertKey || (now - lastAlertAt) >= cooldown {
-                        alertText = Self.formatAlert(prefix: label, title: title.isEmpty ? app : title, msg: msg)
-                        lastAlertKey = key
-                        lastAlertAt = now
-                    }
+                    let candidate = Self.formatAlert(prefix: label, title: title.isEmpty ? app : title, msg: msg)
+                    alertText = tryEmitAlert(key: key, candidate: candidate, now: now)
                 }
             }
 
         case let .notify(title, msg):
             let key = "osc:\(title):\(msg)"
-            if key != lastAlertKey || (now - lastAlertAt) >= cooldown {
-                alertText = Self.formatAlert(prefix: "Terminal alert", title: title, msg: msg)
-                lastAlertKey = key
-                lastAlertAt = now
-            }
+            let candidate = Self.formatAlert(prefix: "[terminal] Alert", title: title, msg: msg)
+            alertText = tryEmitAlert(key: key, candidate: candidate, now: now)
         }
 
         return TerminalOSCAlertResult(statusChanged: statusChanged, agentStatus: currentStatus, alertText: alertText)

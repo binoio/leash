@@ -17,6 +17,8 @@ public final class NativeTerminalSession {
     private var stopped = false
     private var active = true
     private var hasActiveLeader = false
+    private var startedAt: TimeInterval = 0
+    private var headlessProbeReplies = 0
     private let oscScanner = TerminalOSCScanner()
 
     private let onOutput: (Data) -> Void
@@ -66,6 +68,8 @@ public final class NativeTerminalSession {
 
         self.masterFd = master
         self.childPid = pid
+        self.startedAt = Date().timeIntervalSince1970
+        self.headlessProbeReplies = 0
 
         let flags = fcntl(master, F_GETFL)
         _ = fcntl(master, F_SETFL, flags | O_NONBLOCK)
@@ -177,8 +181,10 @@ public final class NativeTerminalSession {
                 for ev in oscScanner.feed(chunk) {
                     onOSCEvent(ev)
                 }
-                if !hasActiveLeader {
+                if !hasActiveLeader && headlessProbeReplies < 3 && (Date().timeIntervalSince1970 - startedAt) <= 5.0 {
                     for reply in detectStatelessTerminalQueries(chunk) {
+                        guard headlessProbeReplies < 3 else { break }
+                        headlessProbeReplies += 1
                         writeRawLocked(reply)
                     }
                 }
