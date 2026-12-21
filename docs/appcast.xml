@@ -6,6 +6,32 @@
         <description>Sparkle update feed for Leash.</description>
         <language>en</language>
         <item>
+            <title>1.6.2</title>
+            <pubDate>Mon, 21 Dec 2026 13:27:09 -0500</pubDate>
+            <sparkle:version>1.6.2</sparkle:version>
+            <sparkle:shortVersionString>1.6.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.6.2</title></head>
+  <body>
+    <h2>Leash 1.6.2</h2>
+    <h3>Security update</h3>
+    <p>Leash 1.6.1 could write room secrets and private signing seeds to <code>config.json</code> if a Keychain save failed. This update excludes those fields from new configuration files. If a save fails, Leash reports the error and preserves the last saved configuration and keys for all rooms.</p>
+    <h3>Updating</h3>
+    <ul>
+      <li>Launch Leash after updating. It automatically moves any keys found in the old file to the macOS login Keychain.</li>
+      <li>If migration fails, the original file still contains those keys. Unlock your login keychain, allow Leash access and click <strong>Retry</strong>. Keep the file private and in place until migration succeeds.</li>
+      <li>If joining a room fails during a save, retry with the same link before quitting Leash. This lets Leash reuse the identity admitted by a single-use invite.</li>
+    </ul>
+    <p>The new configuration format requires Leash 1.6.2 or later. This build runs on Apple silicon with macOS 14 or later. Post-quantum rooms require macOS 26 or later.</p>
+  </body>
+</html>
+]]></description>
+            <enclosure url="https://github.com/binoio/leash/releases/download/v1.6.2/Leash-1.6.2.zip" length="4217187" type="application/octet-stream" sparkle:edSignature="sI1Gnqc+D9X3eJkETIk7xPITvm/dqketss6uZvjEeewWu2acDeTL+1a/eL3i7SoZCzTPUuRr8mOAcZHYxwaVCg=="/>
+        </item>
+        <item>
             <title>1.6.1</title>
             <pubDate>Sun, 06 Dec 2026 22:15:51 -0500</pubDate>
             <sparkle:version>1.6.1</sparkle:version>
@@ -50,29 +76,6 @@
 </html>
 ]]></description>
             <enclosure url="https://github.com/binoio/leash/releases/download/v1.6.0/Leash-1.6.0.zip" length="4176724" type="application/octet-stream" sparkle:edSignature="KtAvDwgxd/6Qi5wgKi7lvkJF0hn2zvv7F653fbaUhx83oeVgHIKERPUDCZWztkWe0npeq8vIrbkKYOvsH/GDCA=="/>
-        </item>
-        <item>
-            <title>1.5.0</title>
-            <pubDate>Sat, 05 Dec 2026 11:38:23 -0500</pubDate>
-            <sparkle:version>1.5.0</sparkle:version>
-            <sparkle:shortVersionString>1.5.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<!doctype html>
-<html lang="en">
-  <head><meta charset="utf-8" /><title>Leash 1.5.0</title></head>
-  <body>
-    <h2>Leash 1.5.0</h2>
-    <ul>
-      <li><strong>Screen sharing is now video</strong>: a continuous ScreenCaptureKit stream encoded with the Mac's hardware H.264 encoder; updates carry only what changed, so sharing is smoother and uses far less bandwidth.</li>
-      <li><strong>Nothing is captured while the screen is still or unwatched</strong>: frames are produced only when the screen changes, and capture stops while no viewer is watching.</li>
-      <li><strong>Self-healing picture</strong>: a viewer that misses a frame gets a fresh full picture on request.</li>
-      <li><strong>Works with every viewer</strong>: browsers without video decoding, and older Collar tabs, get JPEG frames as before.</li>
-    </ul>
-  </body>
-</html>
-]]></description>
-            <enclosure url="https://github.com/binoio/leash/releases/download/v1.5.0/Leash-1.5.0.zip" length="4136735" type="application/octet-stream" sparkle:edSignature="C3W0zc6yGO8dfr9mWRQMHGCtnTxWUpSaKAitpn5Dh18cx5Xq85ySuPdWbEswWi0atsnALjSIMlPUzOETXF3bAw=="/>
         </item>
     </channel>
 </rss>
