@@ -11,11 +11,13 @@ public struct MainView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            headerBar
+            headerBar.disabled(manager.loadError != nil)
             Divider()
+            ConfigurationWarning(manager: manager)
             ScrollView {
-                roomsSection
-                    .padding(20)
+                if manager.loadError == nil {
+                    roomsSection.padding(20)
+                }
             }
         }
         .frame(minWidth: 620, minHeight: 420)
@@ -99,6 +101,25 @@ public struct MainView: View {
                 }
                 .animation(.easeInOut(duration: 0.3), value: manager.rooms.map(\.id))
             }
+        }
+    }
+}
+
+struct ConfigurationWarning: View {
+    @ObservedObject var manager: LeashManager
+
+    var body: some View {
+        if let message = manager.loadError.map({ "Leash couldn’t load your rooms. " + $0.localizedDescription }) ?? manager.saveError {
+            HStack {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if manager.loadError != nil {
+                    Button("Retry") { manager.retryLoad() }
+                }
+            }
+            .padding()
         }
     }
 }

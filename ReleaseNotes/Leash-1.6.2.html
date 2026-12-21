@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Leash 1.6.2</title></head>
+  <body>
+    <h2>Leash 1.6.2</h2>
+    <h3>Security update</h3>
+    <p>Leash 1.6.1 could write room secrets and private signing seeds to <code>config.json</code> if a Keychain save failed. This update excludes those fields from new configuration files. If a save fails, Leash reports the error and preserves the last saved configuration and keys for all rooms.</p>
+    <h3>Updating</h3>
+    <ul>
+      <li>Launch Leash after updating. It automatically moves any keys found in the old file to the macOS login Keychain.</li>
+      <li>If migration fails, the original file still contains those keys. Unlock your login keychain, allow Leash access and click <strong>Retry</strong>. Keep the file private and in place until migration succeeds.</li>
+      <li>If joining a room fails during a save, retry with the same link before quitting Leash. This lets Leash reuse the identity admitted by a single-use invite.</li>
+    </ul>
+    <p>The new configuration format requires Leash 1.6.2 or later. This build runs on Apple silicon with macOS 14 or later. Post-quantum rooms require macOS 26 or later.</p>
+  </body>
+</html>

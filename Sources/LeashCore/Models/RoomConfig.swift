@@ -42,6 +42,8 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
     public var shellPath: String
     public var screenFPS: Int
     public var screenMaxWidth: Int
+    // Only present on disk when a change of secrets required a new Keychain account.
+    fileprivate var secretVersion: UUID?
 
     public init(
         id: String,
@@ -82,7 +84,11 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, origin, roomSecret, ownerFingerprint, label, hostName, identity
         case allowTerminal, allowScreen, allowInteractiveControl, autoApproveRemoteControl
-        case autoJoin, notifyTerminalAlerts, shellPath, screenFPS, screenMaxWidth
+        case autoJoin, notifyTerminalAlerts, shellPath, screenFPS, screenMaxWidth, secretVersion
+    }
+
+    private enum IdentityKeys: String, CodingKey {
+        case pubKey, privSeed, fingerprint, pqSeed, pqPub, kid
     }
 
     // 1.0.0 stored an implicit `autoConnect: true` on every room; it is intentionally
@@ -91,11 +97,20 @@ public struct JoinedRoomConfig: Codable, Identifiable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(String.self, forKey: .id)
         self.origin = try c.decode(String.self, forKey: .origin)
-        self.roomSecret = try c.decode(String.self, forKey: .roomSecret)
+        self.roomSecret = try c.decodeIfPresent(String.self, forKey: .roomSecret) ?? ""
+        self.secretVersion = try c.decodeIfPresent(UUID.self, forKey: .secretVersion)
         self.ownerFingerprint = try c.decode(String.self, forKey: .ownerFingerprint)
         self.label = try c.decode(String.self, forKey: .label)
         self.hostName = try c.decode(String.self, forKey: .hostName)
-        self.identity = try c.decode(CollarIdentity.self, forKey: .identity)
+        let keys = try c.nestedContainer(keyedBy: IdentityKeys.self, forKey: .identity)
+        self.identity = CollarIdentity(
+            pubKey: try keys.decode(String.self, forKey: .pubKey),
+            privSeed: try keys.decodeIfPresent(String.self, forKey: .privSeed) ?? "",
+            fingerprint: try keys.decode(String.self, forKey: .fingerprint),
+            pqSeed: try keys.decodeIfPresent(String.self, forKey: .pqSeed),
+            pqPub: try keys.decodeIfPresent(String.self, forKey: .pqPub),
+            kid: try keys.decodeIfPresent(String.self, forKey: .kid)
+        )
         self.allowTerminal = try c.decodeIfPresent(Bool.self, forKey: .allowTerminal) ?? true
         self.allowScreen = try c.decodeIfPresent(Bool.self, forKey: .allowScreen) ?? true
         self.allowInteractiveControl = try c.decodeIfPresent(Bool.self, forKey: .allowInteractiveControl) ?? true
@@ -130,12 +145,76 @@ public struct LeashStoreData: Codable, Equatable, Sendable {
         self.rooms = rooms
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case presentationMode, hasCompletedOnboarding, keepAwakeWhenJoined, rooms
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try ConfigMetadata(self).encode(to: encoder)
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.presentationMode = try c.decodeIfPresent(AppPresentationMode.self, forKey: .presentationMode) ?? .dockAndMenuBar
         self.hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         self.keepAwakeWhenJoined = try c.decodeIfPresent(Bool.self, forKey: .keepAwakeWhenJoined) ?? false
         self.rooms = try c.decodeIfPresent([JoinedRoomConfig].self, forKey: .rooms) ?? []
+    }
+}
+
+/// The file encoder only receives this projection. Inline secrets are accepted
+/// when decoding legacy files, but have no representation in the new format.
+private struct ConfigMetadata: Encodable {
+    let presentationMode: AppPresentationMode
+    let hasCompletedOnboarding: Bool
+    let keepAwakeWhenJoined: Bool
+    var rooms: [Room]
+
+    struct PublicIdentity: Encodable {
+        let pubKey: String
+        let fingerprint: String
+        let pqPub: String?
+        let kid: String?
+    }
+
+    struct Room: Encodable {
+        let id: String
+        let origin: String
+        let ownerFingerprint: String
+        let label: String
+        let hostName: String
+        let identity: PublicIdentity
+        let allowTerminal: Bool
+        let allowScreen: Bool
+        let allowInteractiveControl: Bool
+        let autoApproveRemoteControl: Bool
+        let autoJoin: Bool
+        let notifyTerminalAlerts: Bool
+        let shellPath: String
+        let screenFPS: Int
+        let screenMaxWidth: Int
+        var secretVersion: UUID?
+    }
+
+    init(_ store: LeashStoreData) {
+        presentationMode = store.presentationMode
+        hasCompletedOnboarding = store.hasCompletedOnboarding
+        keepAwakeWhenJoined = store.keepAwakeWhenJoined
+        rooms = store.rooms.map { room in
+            let identity = room.identity
+            return Room(
+                id: room.id, origin: room.origin, ownerFingerprint: room.ownerFingerprint,
+                label: room.label, hostName: room.hostName,
+                identity: PublicIdentity(pubKey: identity.pubKey, fingerprint: identity.fingerprint,
+                                         pqPub: identity.pqPub, kid: identity.kid),
+                allowTerminal: room.allowTerminal, allowScreen: room.allowScreen,
+                allowInteractiveControl: room.allowInteractiveControl,
+                autoApproveRemoteControl: room.autoApproveRemoteControl,
+                autoJoin: room.autoJoin, notifyTerminalAlerts: room.notifyTerminalAlerts,
+                shellPath: room.shellPath, screenFPS: room.screenFPS, screenMaxWidth: room.screenMaxWidth,
+                secretVersion: room.secretVersion
+            )
+        }
     }
 }
 
@@ -234,6 +313,49 @@ public final class InMemoryRoomSecretStore: RoomSecretStore, @unchecked Sendable
     }
 }
 
+public enum LeashConfigError: LocalizedError, Equatable {
+    case keychainSaveFailed(roomId: String)
+    case secretsUnavailable(roomId: String)
+    case duplicateRoom
+    case migrationFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .keychainSaveFailed:
+            return "Leash couldn’t save room keys to Keychain. Unlock your login keychain, allow Leash access and retry."
+        case .secretsUnavailable:
+            return "Leash couldn’t read all room keys. Unlock your login keychain, allow Leash access and retry."
+        case .migrationFailed:
+            return "Room keys are still in the original configuration file. Unlock your login keychain, allow Leash access and retry migration."
+        case .duplicateRoom:
+            return "The configuration contains duplicate room IDs. Remove the duplicate and retry."
+        }
+    }
+}
+
+private extension JoinedRoomConfig {
+    func account(version: UUID?) -> String {
+        version.map { "\(id):\($0.uuidString)" } ?? id
+    }
+
+    var account: String { account(version: secretVersion) }
+
+    var secrets: RoomSecretBundle {
+        RoomSecretBundle(roomSecret: roomSecret, privSeed: identity.privSeed, pqSeed: identity.pqSeed)
+    }
+
+    var hasInlineSecrets: Bool {
+        !roomSecret.isEmpty || !identity.privSeed.isEmpty || identity.pqSeed?.isEmpty == false
+    }
+
+    func requireSecrets() throws {
+        guard !roomSecret.isEmpty, !identity.privSeed.isEmpty,
+              identity.pqPub == nil || identity.pqSeed?.isEmpty == false else {
+            throw LeashConfigError.secretsUnavailable(roomId: id)
+        }
+    }
+}
+
 public final class LeashConfigStore {
     public let fileURL: URL
     private let secretStore: RoomSecretStore
@@ -251,20 +373,24 @@ public final class LeashConfigStore {
         }
     }
 
-    public func deleteSecrets(roomId: String) {
-        secretStore.delete(roomId: roomId)
-    }
-
-    public func load() -> LeashStoreData {
-        guard let data = try? Data(contentsOf: fileURL),
-              var decoded = try? JSONDecoder().decode(LeashStoreData.self, from: data) else {
+    private func readConfig() throws -> LeashStoreData {
+        do {
+            return try JSONDecoder().decode(LeashStoreData.self, from: Data(contentsOf: fileURL))
+        } catch CocoaError.fileReadNoSuchFile {
             return LeashStoreData()
         }
-        var migrated = false
+    }
+
+    public func load() throws -> LeashStoreData {
+        var decoded = try readConfig()
+        var needsMigration = false
         for i in decoded.rooms.indices {
             let room = decoded.rooms[i]
-            let hasInlineSecrets = !room.roomSecret.isEmpty || !room.identity.privSeed.isEmpty || (room.identity.pqSeed?.isEmpty == false)
-            if let stored = secretStore.load(roomId: room.id) {
+            // A failed save in older releases could leave newer inline secrets alongside
+            // a stale Keychain entry. Keep the inline copy until the entire save commits.
+            if room.hasInlineSecrets {
+                needsMigration = true
+            } else if let stored = secretStore.load(roomId: room.account) {
                 decoded.rooms[i].roomSecret = stored.roomSecret
                 decoded.rooms[i].identity = CollarIdentity(
                     pubKey: room.identity.pubKey,
@@ -274,54 +400,72 @@ public final class LeashConfigStore {
                     pqPub: room.identity.pqPub,
                     kid: room.identity.kid
                 )
-                if hasInlineSecrets { migrated = true }
-            } else if hasInlineSecrets {
-                let bundle = RoomSecretBundle(
-                    roomSecret: room.roomSecret,
-                    privSeed: room.identity.privSeed,
-                    pqSeed: room.identity.pqSeed
-                )
-                if secretStore.save(bundle, for: room.id) {
-                    migrated = true
-                }
             }
+            try decoded.rooms[i].requireSecrets()
+            decoded.rooms[i].secretVersion = nil
         }
-        if migrated {
-            save(decoded)
+        if needsMigration {
+            do {
+                try save(decoded)
+            } catch LeashConfigError.keychainSaveFailed {
+                throw LeashConfigError.migrationFailed
+            }
         }
         return decoded
     }
 
-    public func save(_ store: LeashStoreData) {
+    public func save(_ store: LeashStoreData) throws {
+        let previous = try readConfig()
         let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        var toWrite = store
-        for i in toWrite.rooms.indices {
-            let room = toWrite.rooms[i]
-            let bundle = RoomSecretBundle(
-                roomSecret: room.roomSecret,
-                privSeed: room.identity.privSeed,
-                pqSeed: room.identity.pqSeed
-            )
-            if secretStore.save(bundle, for: room.id) {
-                toWrite.rooms[i].roomSecret = ""
-                toWrite.rooms[i].identity = CollarIdentity(
-                    pubKey: room.identity.pubKey,
-                    privSeed: "",
-                    fingerprint: room.identity.fingerprint,
-                    pqSeed: nil,
-                    pqPub: room.identity.pqPub,
-                    kid: room.identity.kid
-                )
+        // The atomic file replacement commits the set of Keychain accounts. Never
+        // overwrite a different bundle referenced by the current file, even briefly.
+        var metadata = ConfigMetadata(store)
+        var staged = Set<String>()
+        var retained = Set<String>()
+        var ids = Set<String>()
+        do {
+            for i in store.rooms.indices {
+                let room = store.rooms[i]
+                guard ids.insert(room.id).inserted else { throw LeashConfigError.duplicateRoom }
+                try room.requireSecrets()
+                let old = previous.rooms.first { $0.id == room.id }
+                let bundle = room.secrets
+                let existing = secretStore.load(roomId: old?.account ?? room.id)
+                if let old, !old.hasInlineSecrets, existing == nil {
+                    throw LeashConfigError.secretsUnavailable(roomId: room.id)
+                }
+                let version = existing != nil && existing != bundle ? UUID() : old?.secretVersion
+                metadata.rooms[i].secretVersion = version
+                let account = room.account(version: version)
+                guard secretStore.save(bundle, for: account) else {
+                    throw LeashConfigError.keychainSaveFailed(roomId: room.id)
+                }
+                if existing != bundle { staged.insert(account) }
+                retained.insert(account)
             }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(metadata)
+            try writeConfig(data)
+        } catch {
+            for account in staged { secretStore.delete(roomId: account) }
+            throw error
         }
+        for room in previous.rooms where !retained.contains(room.account) {
+            secretStore.delete(roomId: room.account)
+        }
+    }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(toWrite) {
-            try? data.write(to: fileURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    private func writeConfig(_ data: Data) throws {
+        // Set permissions before the commit so a chmod failure also leaves the old file intact.
+        let temporary = fileURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try data.write(to: temporary, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+        guard rename(temporary.path, fileURL.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 }

@@ -83,7 +83,7 @@
             <p>The app contains no analytics SDKs, no advertising frameworks, no crash reporting services, and no telemetry.</p>
 
             <h2>Local Storage</h2>
-            <p>Joined room configurations and per-room identity keys are stored locally on your Mac in <code>~/Library/Application Support/Leash/</code>.</p>
+            <p>Leash saves room settings and public keys in <code>~/Library/Application Support/Leash/config.json</code> and stores room secrets and private signing seeds in the macOS login Keychain. If an older configuration contains secrets, Leash keeps the original file intact until it can save all keys to Keychain.</p>
 
             <h2>Device Authorization</h2>
             <p>For delegated input, Leash asks the Collar relay you configured for the current signed access record for the room and device public key.</p>

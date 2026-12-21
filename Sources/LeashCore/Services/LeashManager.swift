@@ -4,11 +4,13 @@ import Foundation
 
 @MainActor
 public final class LeashManager: ObservableObject {
-    @Published public var presentationMode: AppPresentationMode
-    @Published public var hasCompletedOnboarding: Bool
-    @Published public var keepAwakeWhenJoined: Bool
+    @Published public var presentationMode: AppPresentationMode = .dockAndMenuBar
+    @Published public var hasCompletedOnboarding = false
+    @Published public var keepAwakeWhenJoined = false
     @Published public private(set) var isKeepingMacAwake: Bool = false
-    @Published public var rooms: [JoinedRoomConfig]
+    @Published public var rooms: [JoinedRoomConfig] = []
+    @Published public private(set) var loadError: Error?
+    @Published public private(set) var saveError: String?
     @Published public private(set) var connections: [String: RoomConnection] = [:]
     @Published public var showingJoinRoomSheet: Bool = false
     /// A room opened from a leash:// link, waiting for the person to review it.
@@ -21,13 +23,32 @@ public final class LeashManager: ObservableObject {
     public let permissions = PermissionsManager()
     public let loginItem = LoginItemManager()
     private let store: LeashConfigStore
+    // An invite is single-use. A local save retry must use the identity already admitted.
+    private var redeemedJoin: (link: ParsedRoomLink, identity: CollarIdentity)?
     private let sleepAssertion = SleepAssertionManager()
     private var connectionCancellables: [String: AnyCancellable] = [:]
     public var onPresentationModeChanged: ((AppPresentationMode) -> Void)?
 
     public init(store: LeashConfigStore = LeashConfigStore()) {
         self.store = store
-        let loaded = store.load()
+        loadConfiguration()
+    }
+
+    public func retryLoad() {
+        guard loadError != nil else { return }
+        loadConfiguration()
+        if loadError == nil { onPresentationModeChanged?(presentationMode) }
+    }
+
+    private func loadConfiguration() {
+        let loaded: LeashStoreData
+        do {
+            loaded = try store.load()
+            loadError = nil
+        } catch {
+            loadError = error
+            return
+        }
         self.presentationMode = loaded.presentationMode
         self.hasCompletedOnboarding = loaded.hasCompletedOnboarding
         self.keepAwakeWhenJoined = loaded.keepAwakeWhenJoined
@@ -46,12 +67,11 @@ public final class LeashManager: ObservableObject {
     }
 
     public var shouldShowFirstLaunchPermissions: Bool {
-        !hasCompletedOnboarding && (!permissions.screenRecordingGranted || !permissions.accessibilityGranted)
+        loadError == nil && !hasCompletedOnboarding && (!permissions.screenRecordingGranted || !permissions.accessibilityGranted)
     }
 
     public func completeOnboarding() {
-        hasCompletedOnboarding = true
-        persist()
+        persist { $0.hasCompletedOnboarding = true }
     }
 
     public static var defaultHostName: String {
@@ -68,15 +88,15 @@ public final class LeashManager: ObservableObject {
     }
 
     public func setPresentationMode(_ mode: AppPresentationMode) {
-        presentationMode = mode
-        persist()
-        onPresentationModeChanged?(mode)
+        if persist({ $0.presentationMode = mode }) {
+            onPresentationModeChanged?(mode)
+        }
     }
 
     public func setKeepAwakeWhenJoined(_ enabled: Bool) {
-        keepAwakeWhenJoined = enabled
-        persist()
-        updateSleepAssertion()
+        if persist({ $0.keepAwakeWhenJoined = enabled }) {
+            updateSleepAssertion()
+        }
     }
 
     /// Handles leash://join?room=<guest link>. Never joins by itself: it opens the
@@ -135,31 +155,41 @@ public final class LeashManager: ObservableObject {
         autoJoin: Bool = false,
         notifyTerminalAlerts: Bool = false
     ) async throws {
+        if let loadError { throw loadError }
         let parsed = try ParsedRoomLink.parse(rawURL)
         // Keep this Mac's key for a room it already joined; a new room gets a new key.
         // v2 rooms (43-character owner kid) need a post-quantum hybrid key (macOS 26+).
         let v2 = PQ.isKid(parsed.ownerFingerprint)
         if v2, !PQ.isSupported { throw CollarCryptoError.invalidRoomURL(PQ.unsupportedMessage) }
-        let existing = rooms.first(where: { $0.id == parsed.roomId })?.identity
-        let identity = try existing.flatMap { v2 && !$0.isV2 ? nil : $0 } ?? (v2 ? CollarIdentity.generateV2() : CollarIdentity.generate())
-        if let token = parsed.inviteToken {
-            try await Self.redeemInvite(origin: parsed.origin, roomId: parsed.roomId, identity: identity, token: token)
+        let identity: CollarIdentity
+        if let redeemedJoin, redeemedJoin.link == parsed {
+            identity = redeemedJoin.identity
+        } else {
+            let existing = rooms.first(where: { $0.id == parsed.roomId })?.identity
+            identity = try existing.flatMap { v2 && !$0.isV2 ? nil : $0 } ?? (v2 ? CollarIdentity.generateV2() : CollarIdentity.generate())
+            if let token = parsed.inviteToken {
+                try await Self.redeemInvite(origin: parsed.origin, roomId: parsed.roomId, identity: identity, token: token)
+                redeemedJoin = (parsed, identity)
+            }
         }
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanHost = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        var next = configuration
         if let idx = rooms.firstIndex(where: { $0.id == parsed.roomId }) {
-            rooms[idx].origin = parsed.origin
-            rooms[idx].roomSecret = parsed.roomSecret
-            rooms[idx].ownerFingerprint = parsed.ownerFingerprint
-            rooms[idx].label = cleanLabel.isEmpty ? rooms[idx].label : cleanLabel
-            rooms[idx].hostName = cleanHost.isEmpty ? rooms[idx].hostName : cleanHost
-            rooms[idx].allowTerminal = allowTerminal
-            rooms[idx].allowScreen = allowScreen
-            rooms[idx].allowInteractiveControl = allowInteractiveControl
-            rooms[idx].autoApproveRemoteControl = autoApproveRemoteControl
-            rooms[idx].autoJoin = autoJoin
-            rooms[idx].notifyTerminalAlerts = notifyTerminalAlerts
+            next.rooms[idx].identity = identity
+            next.rooms[idx].origin = parsed.origin
+            next.rooms[idx].roomSecret = parsed.roomSecret
+            next.rooms[idx].ownerFingerprint = parsed.ownerFingerprint
+            next.rooms[idx].label = cleanLabel.isEmpty ? next.rooms[idx].label : cleanLabel
+            next.rooms[idx].hostName = cleanHost.isEmpty ? next.rooms[idx].hostName : cleanHost
+            next.rooms[idx].allowTerminal = allowTerminal
+            next.rooms[idx].allowScreen = allowScreen
+            next.rooms[idx].allowInteractiveControl = allowInteractiveControl
+            next.rooms[idx].autoApproveRemoteControl = autoApproveRemoteControl
+            next.rooms[idx].autoJoin = autoJoin
+            next.rooms[idx].notifyTerminalAlerts = notifyTerminalAlerts
+            try commit(next)
             connections[parsed.roomId]?.updateConfig(rooms[idx])
             connections[parsed.roomId]?.connect()
         } else {
@@ -178,20 +208,21 @@ public final class LeashManager: ObservableObject {
                 autoJoin: autoJoin,
                 notifyTerminalAlerts: notifyTerminalAlerts
             )
-            rooms.insert(room, at: 0)
+            next.rooms.insert(room, at: 0)
+            try commit(next)
             let conn = RoomConnection(config: room)
             registerConnection(conn, for: room.id)
             conn.connect()
         }
-        persist()
+        redeemedJoin = nil
         updateSleepAssertion()
     }
 
     public func updateRoom(_ updated: JoinedRoomConfig) {
         guard let idx = rooms.firstIndex(where: { $0.id == updated.id }) else { return }
-        rooms[idx] = updated
-        connections[updated.id]?.updateConfig(updated)
-        persist()
+        if persist({ $0.rooms[idx] = updated }) {
+            connections[updated.id]?.updateConfig(updated)
+        }
     }
 
     public func connect(roomId: String) {
@@ -207,17 +238,16 @@ public final class LeashManager: ObservableObject {
     }
 
     public func leaveAndRemove(roomId: String) {
-        Task {
-            if let conn = connections[roomId] {
-                await conn.leaveRoom()
-                connections.removeValue(forKey: roomId)
-                connectionCancellables.removeValue(forKey: roomId)
-            }
-            rooms.removeAll { $0.id == roomId }
-            store.deleteSecrets(roomId: roomId)
-            persist()
-            updateSleepAssertion()
-        }
+        guard let connection = removeRoom(roomId) else { return }
+        Task { await connection.leaveRoom() }
+    }
+
+    private func removeRoom(_ roomId: String) -> RoomConnection? {
+        guard persist({ $0.rooms.removeAll { $0.id == roomId } }) else { return nil }
+        connectionCancellables.removeValue(forKey: roomId)
+        let connection = connections.removeValue(forKey: roomId)
+        updateSleepAssertion()
+        return connection
     }
 
     public func shutdownAll() {
@@ -245,14 +275,8 @@ public final class LeashManager: ObservableObject {
             // Leave the red "Room Closed" card up briefly, then fade, then remove.
             try? await Task.sleep(nanoseconds: UInt64((Self.closedRoomFadeSeconds + 0.5) * 1_000_000_000))
             guard let self, self.fadingRoomIDs.contains(roomId) else { return }
-            self.connections[roomId]?.disconnect()
-            self.connections.removeValue(forKey: roomId)
-            self.connectionCancellables.removeValue(forKey: roomId)
-            self.rooms.removeAll { $0.id == roomId }
-            self.store.deleteSecrets(roomId: roomId)
+            self.removeRoom(roomId)?.disconnect()
             self.fadingRoomIDs.remove(roomId)
-            self.persist()
-            self.updateSleepAssertion()
         }
     }
 
@@ -267,14 +291,36 @@ public final class LeashManager: ObservableObject {
         }
     }
 
-    private func persist() {
-        store.save(
-            LeashStoreData(
-                presentationMode: presentationMode,
-                hasCompletedOnboarding: hasCompletedOnboarding,
-                keepAwakeWhenJoined: keepAwakeWhenJoined,
-                rooms: rooms
-            )
+    private var configuration: LeashStoreData {
+        LeashStoreData(
+            presentationMode: presentationMode,
+            hasCompletedOnboarding: hasCompletedOnboarding,
+            keepAwakeWhenJoined: keepAwakeWhenJoined,
+            rooms: rooms
         )
+    }
+
+    private func commit(_ next: LeashStoreData) throws {
+        try store.save(next)
+        saveError = nil
+        if presentationMode != next.presentationMode { presentationMode = next.presentationMode }
+        if hasCompletedOnboarding != next.hasCompletedOnboarding { hasCompletedOnboarding = next.hasCompletedOnboarding }
+        if keepAwakeWhenJoined != next.keepAwakeWhenJoined { keepAwakeWhenJoined = next.keepAwakeWhenJoined }
+        if rooms != next.rooms { rooms = next.rooms }
+    }
+
+    @discardableResult
+    private func persist(_ change: (inout LeashStoreData) -> Void) -> Bool {
+        // Never replace a configuration we couldn't load with the initial empty state.
+        guard loadError == nil else { return false }
+        var next = configuration
+        change(&next)
+        do {
+            try commit(next)
+            return true
+        } catch {
+            saveError = "Changes weren’t saved. " + error.localizedDescription
+            return false
+        }
     }
 }

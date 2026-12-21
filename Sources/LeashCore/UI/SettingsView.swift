@@ -15,6 +15,7 @@ public struct SettingsView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 20) {
+            ConfigurationWarning(manager: manager)
             Form {
                 Section("General") {
                     Toggle("Launch Leash at login", isOn: launchAtLoginBinding)
@@ -105,6 +106,7 @@ public struct SettingsView: View {
                     updatesSection
                 }
             }
+            .disabled(manager.loadError != nil)
             .formStyle(.grouped)
         }
         .padding(24)

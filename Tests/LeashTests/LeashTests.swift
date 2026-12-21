@@ -250,9 +250,9 @@ final class LeashTests: XCTestCase {
             autoApproveRemoteControl: true
         )
         XCTAssertFalse(LeashStoreData().keepAwakeWhenJoined)
-        store.save(LeashStoreData(presentationMode: .dockOnly, hasCompletedOnboarding: true, keepAwakeWhenJoined: true, rooms: [room]))
+        try store.save(LeashStoreData(presentationMode: .dockOnly, hasCompletedOnboarding: true, keepAwakeWhenJoined: true, rooms: [room]))
 
-        let loaded = store.load()
+        let loaded = try store.load()
         XCTAssertEqual(loaded.presentationMode, .dockOnly)
         XCTAssertTrue(loaded.hasCompletedOnboarding)
         XCTAssertTrue(loaded.keepAwakeWhenJoined)
@@ -359,7 +359,7 @@ final class LeashTests: XCTestCase {
             allowInteractiveControl: true,
             autoApproveRemoteControl: true
         )
-        store.save(LeashStoreData(presentationMode: .dockOnly, hasCompletedOnboarding: true, keepAwakeWhenJoined: false, rooms: [room]))
+        try store.save(LeashStoreData(presentationMode: .dockOnly, hasCompletedOnboarding: true, keepAwakeWhenJoined: false, rooms: [room]))
         let manager = LeashManager(store: store)
         XCTAssertEqual(manager.rooms.count, 1)
 
@@ -371,7 +371,7 @@ final class LeashTests: XCTestCase {
         XCTAssertTrue(manager.rooms.isEmpty)
         XCTAssertNil(manager.connections[room.id])
         XCTAssertTrue(manager.fadingRoomIDs.isEmpty)
-        XCTAssertTrue(store.load().rooms.isEmpty, "removal is persisted")
+        XCTAssertTrue(try store.load().rooms.isEmpty, "removal is persisted")
     }
 
     func testLeashJoinLinkParsesGuestLinkAndRefusesUnsafeLinks() throws {
@@ -513,14 +513,30 @@ final class LeashTests: XCTestCase {
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("leash-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let manager = LeashManager(store: LeashConfigStore(directory: dir))
+        let secrets = FailingSecretStore()
+        let store = LeashConfigStore(directory: dir, secretStore: secrets)
+        let manager = LeashManager(store: store)
         let guestLink = "\(relay)/r/\(roomId)#\(secret).\(ownerFp)"
-
-        // The bare guest link joins locally but the relay will not admit it.
         let other = LeashManager(store: LeashConfigStore(directory: dir.appendingPathComponent("other")))
-        try await manager.joinRoom(rawURL: "\(guestLink).\(token)", label: "", hostName: "Leash (Test)",
-                                   allowTerminal: false, allowScreen: false, allowInteractiveControl: false,
-                                   autoApproveRemoteControl: false)
+        func join() async throws {
+            try await manager.joinRoom(rawURL: "\(guestLink).\(token)", label: "", hostName: "Leash (Test)",
+                                       allowTerminal: false, allowScreen: false, allowInteractiveControl: false,
+                                       autoApproveRemoteControl: false)
+        }
+        // The relay has spent the invite before the first local save fails.
+        secrets.allowWrites(0)
+        do {
+            try await join()
+            XCTFail("a failed Keychain write must fail the join")
+        } catch let error as LeashConfigError {
+            XCTAssertEqual(error, .keychainSaveFailed(roomId: roomId))
+        }
+        XCTAssertTrue(manager.rooms.isEmpty)
+        XCTAssertTrue(manager.connections.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path))
+        secrets.allowWrites(nil)
+        try await join()
+        XCTAssertEqual(try store.load().rooms, manager.rooms)
         let joined = try XCTUnwrap(manager.rooms.first)
         func waitFor(_ m: LeashManager, _ expected: RoomConnectionState) async -> RoomConnectionState? {
             for _ in 0..<50 {
@@ -798,7 +814,7 @@ final class LeashTests: XCTestCase {
             label: "Secure",
             hostName: "Mac"
         )
-        store.save(LeashStoreData(rooms: [room]))
+        try store.save(LeashStoreData(rooms: [room]))
 
         // Verify disk JSON contains NO secret material.
         let rawDisk = try String(contentsOf: store.fileURL, encoding: .utf8)
@@ -806,17 +822,16 @@ final class LeashTests: XCTestCase {
         XCTAssertFalse(rawDisk.contains(room.identity.privSeed))
 
         // Hydrates cleanly from secret store.
-        let reloaded = store.load()
+        let reloaded = try store.load()
         XCTAssertEqual(reloaded.rooms.first?.roomSecret, "SUPER_SECRET_ROOM_KEY")
         XCTAssertEqual(reloaded.rooms.first?.identity.privSeed, room.identity.privSeed)
 
         // Simulate legacy plaintext config.json and verify automatic migration removes secrets from disk.
-        let legacyStore = LeashStoreData(rooms: [room])
-        let legacyJSON = try JSONEncoder().encode(legacyStore)
+        let legacyJSON = try JSONEncoder().encode(["rooms": [room]])
         try legacyJSON.write(to: store.fileURL)
         let freshSecrets = InMemoryRoomSecretStore()
         let migrator = LeashConfigStore(directory: dir, secretStore: freshSecrets)
-        let migrated = migrator.load()
+        let migrated = try migrator.load()
         XCTAssertEqual(migrated.rooms.first?.roomSecret, "SUPER_SECRET_ROOM_KEY")
         let afterDisk = try String(contentsOf: store.fileURL, encoding: .utf8)
         XCTAssertFalse(afterDisk.contains("SUPER_SECRET_ROOM_KEY"))
